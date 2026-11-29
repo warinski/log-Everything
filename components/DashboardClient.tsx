@@ -585,6 +585,7 @@ export default function DashboardClient({
                   key={log._id}
                   log={log}
                   userId={userId}
+                  categories={categories}
                   isCollapsed={!Boolean(expandedLogIds[log._id])}
                   onToggleCollapse={() => handleToggleCardCollapse(log._id)}
                   onEdit={(item) => setEditingLog(item)}

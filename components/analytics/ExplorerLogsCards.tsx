@@ -122,8 +122,8 @@ export default function ExplorerLogsCards({
 
   return (
     <div className="space-y-2.5">
-      {/* Sticky Toolbar (Matches Screenshot Bar + Sort Controls) */}
-      <div className="sticky top-0 z-20 bg-white/95 backdrop-blur-xs py-1.5 space-y-2 border-b border-blue-100/60">
+      {/* Unfrozen Toolbar (Header + Sort Controls) */}
+      <div className="py-1 space-y-2">
         {stickyHeader}
 
         <div className="flex items-center justify-between gap-2 rounded-xl border border-blue-100/80 bg-blue-50/35 px-3 py-1.5 text-xs">

@@ -25,6 +25,30 @@ type EditableField =
   | { type: 'notes' }
   | { type: 'tags' };
 
+interface CategoryFieldSchema {
+  key?: string;
+  name?: string;
+  label?: string;
+  type?: string;
+  fieldType?: string;
+  options?: string[] | string;
+  optionsString?: string;
+}
+
+type ResolvedFieldKind =
+  | 'dropdown'
+  | 'checkbox'
+  | 'date'
+  | 'datetime'
+  | 'time'
+  | 'number'
+  | 'text';
+
+interface ResolvedAttributeMeta {
+  kind: ResolvedFieldKind;
+  options: string[];
+}
+
 interface LogCardProps {
   log: LogItem;
   userId: string;
@@ -53,9 +77,191 @@ function parseTagsString(raw: string): string[] {
   );
 }
 
+function normalizeKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+function toDateInputValue(raw: string): string {
+  if (!raw) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return '';
+  const year = parsed.getFullYear();
+  const month = String(parsed.getMonth() + 1).padStart(2, '0');
+  const day = String(parsed.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function toDateTimeLocalValue(raw: string): string {
+  if (!raw) return '';
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(raw)) return raw;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return '';
+  const year = parsed.getFullYear();
+  const month = String(parsed.getMonth() + 1).padStart(2, '0');
+  const day = String(parsed.getDate()).padStart(2, '0');
+  const hours = String(parsed.getHours()).padStart(2, '0');
+  const minutes = String(parsed.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day}T${hours}:${minutes}`;
+}
+
+function toTimeInputValue(raw: string): string {
+  if (!raw) return '';
+  const hhmmMatch = raw.match(/^(\d{1,2}):(\d{2})/);
+  if (hhmmMatch) {
+    return `${hhmmMatch[1].padStart(2, '0')}:${hhmmMatch[2]}`;
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return '';
+  const hours = String(parsed.getHours()).padStart(2, '0');
+  const minutes = String(parsed.getMinutes()).padStart(2, '0');
+  return `${hours}:${minutes}`;
+}
+
+function formatAttributeDraftValue(rawVal: any, kind: ResolvedFieldKind): string {
+  if (rawVal === null || rawVal === undefined) return '';
+  if (kind === 'checkbox') {
+    if (typeof rawVal === 'boolean') return rawVal ? 'true' : 'false';
+    const lowered = String(rawVal).trim().toLowerCase();
+    return lowered === 'true' || lowered === '1' || lowered === 'yes' ? 'true' : 'false';
+  }
+  const str = String(rawVal);
+  if (kind === 'date') return toDateInputValue(str) || str;
+  if (kind === 'datetime') return toDateTimeLocalValue(str) || str;
+  if (kind === 'time') return toTimeInputValue(str) || str;
+  return str;
+}
+
+function extractFieldOptions(field?: CategoryFieldSchema): string[] {
+  if (!field) return [];
+  const source = field.options ?? field.optionsString;
+  if (Array.isArray(source)) {
+    return Array.from(
+      new Set(source.map((opt) => String(opt).trim()).filter(Boolean))
+    );
+  }
+  if (typeof source === 'string') {
+    return Array.from(
+      new Set(
+        source
+          .split(',')
+          .map((opt) => opt.trim())
+          .filter(Boolean)
+      )
+    );
+  }
+  return [];
+}
+
+function resolveAttributeMeta(
+  categories: any[] | undefined,
+  log: LogItem,
+  attrKey: string,
+  currentValue: any
+): ResolvedAttributeMeta {
+  const normalizedAttr = normalizeKey(attrKey);
+  let matchedField: CategoryFieldSchema | undefined;
+
+  if (Array.isArray(categories)) {
+    const rawCatId =
+      typeof log.categoryId === 'object' && log.categoryId !== null
+        ? (log.categoryId as any)._id || (log.categoryId as any).id || String(log.categoryId)
+        : log.categoryId;
+
+    const category =
+      (rawCatId
+        ? categories.find((c) => String(c?._id) === String(rawCatId))
+        : undefined) ||
+      (log.categoryName
+        ? categories.find(
+            (c) =>
+              String(c?.name || '').trim().toLowerCase() ===
+              String(log.categoryName).trim().toLowerCase()
+          )
+        : undefined);
+
+    const fields: CategoryFieldSchema[] = Array.isArray(category?.fields)
+      ? category.fields
+      : [];
+
+    matchedField = fields.find((f) => {
+      const candidates = [f?.key, f?.name, f?.label]
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map(normalizeKey);
+      return candidates.includes(normalizedAttr);
+    });
+  }
+
+  const rawType = String(matchedField?.fieldType || matchedField?.type || '')
+    .trim()
+    .toLowerCase();
+  const rawOptions = extractFieldOptions(matchedField);
+
+  if (rawType === 'dropdown' || rawType === 'select' || rawOptions.length > 0) {
+    const currentStr =
+      currentValue === null || currentValue === undefined ? '' : String(currentValue);
+    const options =
+      currentStr && !rawOptions.includes(currentStr)
+        ? [currentStr, ...rawOptions]
+        : rawOptions;
+    return { kind: 'dropdown', options };
+  }
+
+  if (
+    rawType === 'checkbox' ||
+    rawType === 'boolean' ||
+    rawType === 'bool' ||
+    typeof currentValue === 'boolean'
+  ) {
+    return { kind: 'checkbox', options: [] };
+  }
+
+  if (rawType === 'datetime' || rawType === 'datetime-local') {
+    return { kind: 'datetime', options: [] };
+  }
+
+  if (rawType === 'date') {
+    return { kind: 'date', options: [] };
+  }
+
+  if (rawType === 'time') {
+    return { kind: 'time', options: [] };
+  }
+
+  if (
+    rawType === 'number' ||
+    rawType === 'numeric' ||
+    rawType === 'float' ||
+    rawType === 'integer' ||
+    rawType === 'int' ||
+    typeof currentValue === 'number'
+  ) {
+    return { kind: 'number', options: [] };
+  }
+
+  return { kind: 'text', options: [] };
+}
+
+function coerceAttributeValue(
+  rawVal: string,
+  kind: ResolvedFieldKind,
+  existingVal: any
+): any {
+  if (kind === 'checkbox') {
+    return rawVal === 'true';
+  }
+  if (kind === 'number' || (typeof existingVal === 'number' && rawVal.trim() !== '')) {
+    if (rawVal.trim() === '') return '';
+    const num = Number(rawVal);
+    return Number.isNaN(num) ? rawVal : num;
+  }
+  return rawVal;
+}
+
 export default function LogCard({
   log,
   userId,
+  categories,
   isCollapsed = false,
   onToggleCollapse,
   onDelete,
@@ -71,28 +277,30 @@ export default function LogCard({
   const [activeSingleField, setActiveSingleField] = useState<EditableField | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
+  const buildInitialAttributesDraft = () => {
+    const entries = Object.entries(log.attributes || {});
+    return Object.fromEntries(
+      entries.map(([k, v]) => {
+        const meta = resolveAttributeMeta(categories, log, k, v);
+        return [k, formatAttributeDraftValue(v, meta.kind)];
+      })
+    );
+  };
+
   const [draftTitle, setDraftTitle] = useState(log.title || '');
   const [draftNotes, setDraftNotes] = useState(log.notes || '');
   const [draftTags, setDraftTags] = useState(formatTagsString(log.tags));
-  const [draftAttributes, setDraftAttributes] = useState<Record<string, string>>(() => {
-    const entries = Object.entries(log.attributes || {});
-    return Object.fromEntries(
-      entries.map(([k, v]) => [k, v === null || v === undefined ? '' : String(v)])
-    );
-  });
+  const [draftAttributes, setDraftAttributes] = useState<Record<string, string>>(
+    buildInitialAttributesDraft
+  );
 
   useEffect(() => {
     if (isFullCardEditing || activeSingleField) return;
     setDraftTitle(log.title || '');
     setDraftNotes(log.notes || '');
     setDraftTags(formatTagsString(log.tags));
-    const entries = Object.entries(log.attributes || {});
-    setDraftAttributes(
-      Object.fromEntries(
-        entries.map(([k, v]) => [k, v === null || v === undefined ? '' : String(v)])
-      )
-    );
-  }, [log, isFullCardEditing, activeSingleField]);
+    setDraftAttributes(buildInitialAttributesDraft());
+  }, [log, categories, isFullCardEditing, activeSingleField]);
 
   useEffect(() => {
     if (!isFullCardEditing) return;
@@ -163,20 +371,14 @@ export default function LogCard({
     }
   };
 
-  const commitAttribute = async (attrKey: string) => {
-    const currentRaw =
-      log.attributes && Object.prototype.hasOwnProperty.call(log.attributes, attrKey)
-        ? String(log.attributes[attrKey] ?? '')
-        : '';
-    const nextVal = draftAttributes[attrKey] ?? '';
+  const commitAttribute = async (attrKey: string, overrideDraftVal?: string) => {
+    const existingVal = log.attributes?.[attrKey];
+    const meta = resolveAttributeMeta(categories, log, attrKey, existingVal);
+    const currentFormatted = formatAttributeDraftValue(existingVal, meta.kind);
+    const nextVal = overrideDraftVal ?? draftAttributes[attrKey] ?? '';
 
-    if (nextVal !== currentRaw) {
-      const existingVal = log.attributes?.[attrKey];
-      const coerced =
-        typeof existingVal === 'number' && nextVal.trim() !== '' && !Number.isNaN(Number(nextVal))
-          ? Number(nextVal)
-          : nextVal;
-
+    if (nextVal !== currentFormatted) {
+      const coerced = coerceAttributeValue(nextVal, meta.kind, existingVal);
       const updatedAttributes = {
         ...(log.attributes || {}),
         [attrKey]: coerced,
@@ -219,10 +421,8 @@ export default function LogCard({
 
     for (const [key, rawVal] of Object.entries(draftAttributes)) {
       const prevVal = mergedAttributes[key];
-      mergedAttributes[key] =
-        typeof prevVal === 'number' && rawVal.trim() !== '' && !Number.isNaN(Number(rawVal))
-          ? Number(rawVal)
-          : rawVal;
+      const meta = resolveAttributeMeta(categories, log, key, prevVal);
+      mergedAttributes[key] = coerceAttributeValue(rawVal, meta.kind, prevVal);
     }
 
     await persistUpdate(
@@ -283,12 +483,7 @@ export default function LogCard({
         setDraftTitle(log.title || '');
         setDraftNotes(log.notes || '');
         setDraftTags(formatTagsString(log.tags));
-        const entries = Object.entries(log.attributes || {});
-        setDraftAttributes(
-          Object.fromEntries(
-            entries.map(([k, v]) => [k, v === null || v === undefined ? '' : String(v)])
-          )
-        );
+        setDraftAttributes(buildInitialAttributesDraft());
       }
       return next;
     });
@@ -313,6 +508,140 @@ export default function LogCard({
   const isEditingTags = isFullCardEditing || activeSingleField?.type === 'tags';
   const isEditingAttribute = (key: string) =>
     isFullCardEditing || (activeSingleField?.type === 'attribute' && activeSingleField.key === key);
+
+  const renderAttributeEditor = (key: string, value: any, meta: ResolvedAttributeMeta) => {
+    const isSingleAttrEdit =
+      !isFullCardEditing &&
+      activeSingleField?.type === 'attribute' &&
+      activeSingleField.key === key;
+    const draftVal = draftAttributes[key] ?? formatAttributeDraftValue(value, meta.kind);
+
+    const handleCancel = () => {
+      setDraftAttributes((prev) => ({
+        ...prev,
+        [key]: formatAttributeDraftValue(value, meta.kind),
+      }));
+      setActiveSingleField(null);
+    };
+
+    const handleKeyDown = (e: React.KeyboardEvent) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (isSingleAttrEdit) {
+          void commitAttribute(key);
+        } else {
+          void commitFullCardEdits();
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        handleCancel();
+      }
+    };
+
+    if (meta.kind === 'checkbox') {
+      const checked = draftVal === 'true';
+      return (
+        <label className="inline-flex items-center gap-1.5 py-0.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            autoFocus={isSingleAttrEdit}
+            checked={checked}
+            onChange={(e) => {
+              const nextBoolStr = e.target.checked ? 'true' : 'false';
+              setDraftAttributes((prev) => ({ ...prev, [key]: nextBoolStr }));
+              if (isSingleAttrEdit) {
+                void commitAttribute(key, nextBoolStr);
+              }
+            }}
+            onKeyDown={handleKeyDown}
+            className="h-4 w-4 rounded border-blue-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+          />
+          <span className="font-sans text-xs font-semibold text-gray-700">
+            {checked ? 'Yes' : 'No'}
+          </span>
+        </label>
+      );
+    }
+
+    if (meta.kind === 'dropdown') {
+      return (
+        <select
+          autoFocus={isSingleAttrEdit}
+          value={draftVal}
+          onChange={(e) => {
+            const nextOpt = e.target.value;
+            setDraftAttributes((prev) => ({ ...prev, [key]: nextOpt }));
+            if (isSingleAttrEdit) {
+              void commitAttribute(key, nextOpt);
+            }
+          }}
+          onBlur={() => {
+            if (isSingleAttrEdit) {
+              void commitAttribute(key);
+            }
+          }}
+          onKeyDown={handleKeyDown}
+          style={{ fontSize: '14px', lineHeight: 1.25 }}
+          className="w-full rounded border border-blue-300 bg-white px-1.5 py-0.5 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500"
+        >
+          <option value="">— Select —</option>
+          {meta.options.map((opt) => (
+            <option key={opt} value={opt}>
+              {opt}
+            </option>
+          ))}
+        </select>
+      );
+    }
+
+    const inputType =
+      meta.kind === 'date'
+        ? 'date'
+        : meta.kind === 'datetime'
+        ? 'datetime-local'
+        : meta.kind === 'time'
+        ? 'time'
+        : meta.kind === 'number'
+        ? 'number'
+        : 'text';
+
+    return (
+      <input
+        type={inputType}
+        step={meta.kind === 'number' ? 'any' : undefined}
+        autoFocus={isSingleAttrEdit}
+        value={draftVal}
+        onChange={(e) =>
+          setDraftAttributes((prev) => ({ ...prev, [key]: e.target.value }))
+        }
+        onBlur={() => {
+          if (isSingleAttrEdit) {
+            void commitAttribute(key);
+          }
+        }}
+        onKeyDown={handleKeyDown}
+        style={{ fontSize: '14px', lineHeight: 1.25 }}
+        className="w-full rounded border border-blue-300 bg-white px-1 py-0 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500"
+      />
+    );
+  };
+
+  const renderAttributeDisplayValue = (value: any, meta: ResolvedAttributeMeta) => {
+    if (meta.kind === 'checkbox') {
+      const isChecked =
+        typeof value === 'boolean'
+          ? value
+          : ['true', '1', 'yes'].includes(String(value ?? '').trim().toLowerCase());
+      return isChecked ? 'Yes' : 'No';
+    }
+    if (meta.kind === 'date') {
+      return toDateInputValue(String(value ?? '')) || String(value ?? '');
+    }
+    if (meta.kind === 'time') {
+      return toTimeInputValue(String(value ?? '')) || String(value ?? '');
+    }
+    return String(value ?? '');
+  };
 
   const collapseToggleButton =
     onToggleCollapse && hasCollapsibleDetails && !isFullCardEditing ? (
@@ -526,62 +855,28 @@ export default function LogCard({
             >
               {attributeEntries.map(([key, value]) => {
                 const editingThisAttr = isEditingAttribute(key);
+                const meta = resolveAttributeMeta(categories, log, key, value);
                 return (
                   <div key={key} className="min-w-0">
                     <span className="text-blue-400 block uppercase text-[10px] truncate">
                       {key.replace(/_/g, ' ')}
                     </span>
                     {editingThisAttr ? (
-                      <input
-                        type="text"
-                        autoFocus={
-                          !isFullCardEditing &&
-                          activeSingleField?.type === 'attribute' &&
-                          activeSingleField.key === key
-                        }
-                        value={draftAttributes[key] ?? ''}
-                        onChange={(e) =>
-                          setDraftAttributes((prev) => ({ ...prev, [key]: e.target.value }))
-                        }
-                        onBlur={() => {
-                          if (!isFullCardEditing) {
-                            void commitAttribute(key);
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            if (!isFullCardEditing) {
-                              void commitAttribute(key);
-                            } else {
-                              void commitFullCardEdits();
-                            }
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault();
-                            setDraftAttributes((prev) => ({
-                              ...prev,
-                              [key]: value === null || value === undefined ? '' : String(value),
-                            }));
-                            setActiveSingleField(null);
-                          }
-                        }}
-                        style={{ fontSize: '14px', lineHeight: 1.25 }}
-                        className="w-full rounded border border-blue-300 bg-white px-1 py-0 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500"
-                      />
+                      renderAttributeEditor(key, value, meta)
                     ) : (
                       <span
                         onDoubleClick={(e) => {
                           e.stopPropagation();
                           setDraftAttributes((prev) => ({
                             ...prev,
-                            [key]: value === null || value === undefined ? '' : String(value),
+                            [key]: formatAttributeDraftValue(value, meta.kind),
                           }));
                           setActiveSingleField({ type: 'attribute', key });
                         }}
                         title="Double-click to edit field"
                         className="font-sans text-xs font-semibold text-gray-700 leading-tight break-words inline-block"
                       >
-                        {String(value)}
+                        {renderAttributeDisplayValue(value, meta)}
                       </span>
                     )}
                   </div>
