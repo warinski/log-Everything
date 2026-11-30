@@ -1,17 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import {
-  ArrowDown,
-  ArrowUp,
-  ArrowUpDown,
-  Check,
-  LayoutGrid,
-  Loader2,
-  Pencil,
-  Table2,
-  X,
-} from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Loader2 } from 'lucide-react';
 import { LogItem } from '@/components/LogCard';
 import {
   ExplorerFieldOption,
@@ -22,10 +12,18 @@ import {
   parseTagsInput,
   resolveLogAttribute,
 } from '@/lib/analytics/fieldValueExplorer';
+import { resolveFieldEditorMeta } from '@/lib/analytics/fieldEditorMeta';
 import ExplorerLogsCards from '@/components/analytics/ExplorerLogsCards';
+import ExplorerTableToolbar, {
+  ExplorerViewMode,
+} from '@/components/analytics/ExplorerTableToolbar';
+import ExplorerRowActionBar from '@/components/analytics/ExplorerRowActionBar';
+import ExplorerInlineCellEditor from '@/components/analytics/ExplorerInlineCellEditor';
 
 interface ExplorerLogsTableProps {
   userId?: string;
+  categories?: any[];
+  selectedCategory?: any;
   sortedLogs: LogItem[];
   activeField: ExplorerFieldOption | null;
   selectedFieldKey: string;
@@ -54,10 +52,8 @@ interface ExplorerLogsTableProps {
   onDeleteLog?: (id: string) => void;
   onTagClick?: (tag: string) => void;
   onLogAgain?: (log: LogItem) => Promise<void> | void;
-  onRefreshLogs?: () => void;
+  onRefreshLogs?: () => Promise<void> | void;
 }
-
-type ExplorerViewMode = 'table' | 'cards';
 
 type SingleCellTarget = {
   logId: string;
@@ -65,8 +61,33 @@ type SingleCellTarget = {
   fieldKey?: string;
 };
 
+function findCategoryForLog(categories: any[], log: LogItem, fallbackCategory?: any): any {
+  const rawCatId =
+    typeof log.categoryId === 'object' && log.categoryId !== null
+      ? (log.categoryId as any)._id || (log.categoryId as any).id || String(log.categoryId)
+      : log.categoryId;
+
+  if (rawCatId) {
+    const byId = categories.find((c) => String(c?._id) === String(rawCatId));
+    if (byId) return byId;
+  }
+
+  if (log.categoryName) {
+    const byName = categories.find(
+      (c) =>
+        String(c?.name || '').trim().toLowerCase() ===
+        String(log.categoryName).trim().toLowerCase()
+    );
+    if (byName) return byName;
+  }
+
+  return fallbackCategory;
+}
+
 export default function ExplorerLogsTable({
   userId = '',
+  categories = [],
+  selectedCategory,
   sortedLogs,
   activeField,
   selectedFieldKey,
@@ -98,7 +119,8 @@ export default function ExplorerLogsTable({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
 
-  const [viewMode, setViewMode] = useState<ExplorerViewMode>('table');
+  // Default to Cards View on load/reload across viewports
+  const [viewMode, setViewMode] = useState<ExplorerViewMode>('cards');
   const [hasManualViewChoice, setHasManualViewChoice] = useState(false);
 
   const [highlightedRowId, setHighlightedRowId] = useState<string | null>(null);
@@ -109,22 +131,37 @@ export default function ExplorerLogsTable({
 
   useEffect(() => {
     if (hasManualViewChoice) return;
-    const syncWithViewport = () => {
-      setViewMode(window.innerWidth < 640 ? 'cards' : 'table');
-    };
-    syncWithViewport();
-    window.addEventListener('resize', syncWithViewport);
-    return () => window.removeEventListener('resize', syncWithViewport);
+    setViewMode('cards');
   }, [hasManualViewChoice]);
 
+  const syncRowDraftsToLog = useCallback(
+    (log: LogItem) => {
+      onDraftTitleChange(log._id, log.title ?? '');
+      onDraftNotesChange(log._id, log.notes ?? '');
+      onDraftTagsChange(log._id, formatTagsDisplay(log.tags));
+      attributeFields.forEach((field) => {
+        const cellId = `${log._id}::${field.key}`;
+        const { value: rawVal } = resolveLogAttribute(log.attributes, field);
+        onDraftInputChange(cellId, normalizeFieldValue(rawVal));
+      });
+    },
+    [
+      attributeFields,
+      onDraftTitleChange,
+      onDraftNotesChange,
+      onDraftTagsChange,
+      onDraftInputChange,
+    ]
+  );
+
   const commitSingleCell = useCallback(
-    async (target: SingleCellTarget) => {
+    async (target: SingleCellTarget, overrideValue?: string) => {
       const log = sortedLogs.find((item) => item._id === target.logId);
       if (!log) return;
 
       if (target.kind === 'title') {
         const currentTitle = log.title ?? '';
-        const nextTitle = draftTitles[log._id] ?? currentTitle;
+        const nextTitle = overrideValue ?? draftTitles[log._id] ?? currentTitle;
         if (nextTitle.trim() && nextTitle !== currentTitle) {
           await onCommitTitle(log, nextTitle);
         } else {
@@ -135,7 +172,7 @@ export default function ExplorerLogsTable({
 
       if (target.kind === 'notes') {
         const currentNotes = log.notes ?? '';
-        const nextNotes = draftNotes[log._id] ?? currentNotes;
+        const nextNotes = overrideValue ?? draftNotes[log._id] ?? currentNotes;
         if (nextNotes !== currentNotes) {
           await onCommitNotes(log, nextNotes);
         }
@@ -144,7 +181,7 @@ export default function ExplorerLogsTable({
 
       if (target.kind === 'tags') {
         const currentTagsStr = formatTagsDisplay(log.tags);
-        const nextTagsStr = draftTags[log._id] ?? currentTagsStr;
+        const nextTagsStr = overrideValue ?? draftTags[log._id] ?? currentTagsStr;
         if (
           parseTagsInput(nextTagsStr).join(',') !==
           parseTagsInput(currentTagsStr).join(',')
@@ -160,7 +197,7 @@ export default function ExplorerLogsTable({
         const cellId = `${log._id}::${field.key}`;
         const { value: rawVal } = resolveLogAttribute(log.attributes, field);
         const currentRaw = normalizeFieldValue(rawVal);
-        const nextVal = draftInputs[cellId] ?? currentRaw;
+        const nextVal = overrideValue ?? draftInputs[cellId] ?? currentRaw;
         if (nextVal !== currentRaw) {
           await onCommitAttribute(log, field, nextVal);
         }
@@ -253,8 +290,7 @@ export default function ExplorerLogsTable({
 
     const rowRect = rowEl.getBoundingClientRect();
     const centerY = rowRect.top - boxRect.top + rowRect.height / 2;
-    const clampedY = Math.max(22, Math.min(boxRect.height - 22, centerY));
-    setFloatingActionTop(clampedY);
+    setFloatingActionTop(Math.max(22, Math.min(boxRect.height - 22, centerY)));
   }, [editingRowId, highlightedRowId]);
 
   useLayoutEffect(() => {
@@ -276,7 +312,6 @@ export default function ExplorerLogsTable({
     };
   }, [syncFloatingActionPosition]);
 
-  // Auto-save edits and exit edit mode when clicking outside the active editor/row
   useEffect(() => {
     const handlePointerDownOutside = (event: PointerEvent) => {
       const target = event.target as Node | null;
@@ -291,7 +326,6 @@ export default function ExplorerLogsTable({
           void saveEntireRowById(rowToSave);
           return;
         }
-
         if (activeCellEditor) {
           const cellToSave = activeCellEditor;
           setActiveCellEditor(null);
@@ -299,7 +333,6 @@ export default function ExplorerLogsTable({
           void commitSingleCell(cellToSave);
           return;
         }
-
         setHighlightedRowId(null);
         return;
       }
@@ -351,10 +384,7 @@ export default function ExplorerLogsTable({
     ) {
       return false;
     }
-    if (kind === 'attribute') {
-      return activeCellEditor.fieldKey === fieldKey;
-    }
-    return true;
+    return kind === 'attribute' ? activeCellEditor.fieldKey === fieldKey : true;
   };
 
   const openSingleCellEdit = (
@@ -389,28 +419,14 @@ export default function ExplorerLogsTable({
       onDraftInputChange(cellId, draftInputs[cellId] ?? normalizeFieldValue(rawVal));
     }
 
-    setActiveCellEditor({
-      logId: log._id,
-      kind,
-      fieldKey: field?.key,
-    });
+    setActiveCellEditor({ logId: log._id, kind, fieldKey: field?.key });
   };
 
   const handleStartRowEdit = (e: React.MouseEvent, log: LogItem) => {
     e.stopPropagation();
     setHighlightedRowId(log._id);
     setActiveCellEditor(null);
-
-    onDraftTitleChange(log._id, log.title ?? '');
-    onDraftNotesChange(log._id, log.notes ?? '');
-    onDraftTagsChange(log._id, formatTagsDisplay(log.tags));
-
-    attributeFields.forEach((field) => {
-      const cellId = `${log._id}::${field.key}`;
-      const { value: rawVal } = resolveLogAttribute(log.attributes, field);
-      onDraftInputChange(cellId, normalizeFieldValue(rawVal));
-    });
-
+    syncRowDraftsToLog(log);
     setEditingRowId(log._id);
   };
 
@@ -423,14 +439,7 @@ export default function ExplorerLogsTable({
 
   const handleCancelRowEdit = (e: React.MouseEvent, log: LogItem) => {
     e.stopPropagation();
-    onDraftTitleChange(log._id, log.title ?? '');
-    onDraftNotesChange(log._id, log.notes ?? '');
-    onDraftTagsChange(log._id, formatTagsDisplay(log.tags));
-    attributeFields.forEach((field) => {
-      const cellId = `${log._id}::${field.key}`;
-      const { value: rawVal } = resolveLogAttribute(log.attributes, field);
-      onDraftInputChange(cellId, normalizeFieldValue(rawVal));
-    });
+    syncRowDraftsToLog(log);
     setEditingRowId(null);
     setActiveCellEditor(null);
   };
@@ -443,68 +452,18 @@ export default function ExplorerLogsTable({
 
   return (
     <div ref={tableContainerRef} className="space-y-2.5 pt-1">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[15.2px] text-gray-500">
-        <div className="flex items-center gap-3">
-          <span className="hidden sm:inline">
-            Matching entries:{' '}
-            <strong className="text-gray-800">{sortedLogs.length}</strong>
-          </span>
-
-          {sortConfig && (
-            <button
-              type="button"
-              onClick={onClearSort}
-              className="text-blue-600 hover:underline font-medium cursor-pointer"
-            >
-              Clear sort
-            </button>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2 ml-auto">
-          <div
-            role="group"
-            aria-label="Explorer view mode"
-            className="inline-flex items-center rounded-xl border border-gray-200 bg-gray-50 p-0.5"
-          >
-            <button
-              type="button"
-              onClick={() => handleSelectViewMode('cards')}
-              aria-pressed={viewMode === 'cards'}
-              title="Cards view"
-              aria-label="Cards view"
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[13.9px] font-medium transition-colors cursor-pointer ${
-                viewMode === 'cards'
-                  ? 'bg-white text-blue-600 shadow-2xs'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Cards</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleSelectViewMode('table')}
-              aria-pressed={viewMode === 'table'}
-              title="Table view"
-              aria-label="Table view"
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[13.9px] font-medium transition-colors cursor-pointer ${
-                viewMode === 'table'
-                  ? 'bg-white text-blue-600 shadow-2xs'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              <Table2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Table</span>
-            </button>
-          </div>
-        </div>
-      </div>
+      <ExplorerTableToolbar
+        totalCount={sortedLogs.length}
+        hasActiveSort={Boolean(sortConfig)}
+        onClearSort={onClearSort}
+        viewMode={viewMode}
+        onSelectViewMode={handleSelectViewMode}
+      />
 
       {viewMode === 'cards' ? (
         <ExplorerLogsCards
           userId={userId}
+          categories={categories}
           sortedLogs={sortedLogs}
           activeField={activeField}
           selectedFieldKey={selectedFieldKey}
@@ -526,52 +485,16 @@ export default function ExplorerLogsTable({
           ref={tableBoxRef}
           className="relative rounded-xl border border-blue-200/80 bg-white shadow-2xs"
         >
-          {/* Edit / Save Action Pinned to the Right Edge of the Table Container */}
           {activeRowForAction && floatingActionTop !== null && (
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => e.stopPropagation()}
-              style={{ top: `${floatingActionTop}px` }}
-              className="absolute right-2.5 -translate-y-1/2 z-30 flex items-center gap-1.5 rounded-xl bg-white/95 backdrop-blur-xs p-1.5 shadow-md border border-blue-300"
-            >
-              {editingRowId === activeRowForAction._id ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={(e) => void handleSaveEntireRow(e, activeRowForAction)}
-                    disabled={isSavingRow}
-                    title="Save entire row"
-                    aria-label="Save entire row"
-                    className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    {isSavingRow ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Check className="w-4 h-4" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => handleCancelRowEdit(e, activeRowForAction)}
-                    title="Cancel row edit"
-                    aria-label="Cancel row edit"
-                    className="p-1.5 rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-700 transition-colors cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={(e) => handleStartRowEdit(e, activeRowForAction)}
-                  title="Edit entire row"
-                  aria-label={`Edit entire row for ${activeRowForAction.title || 'entry'}`}
-                  className="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-colors cursor-pointer"
-                >
-                  <Pencil className="w-4 h-4" />
-                </button>
-              )}
-            </div>
+            <ExplorerRowActionBar
+              row={activeRowForAction}
+              top={floatingActionTop}
+              isEditing={editingRowId === activeRowForAction._id}
+              isSaving={isSavingRow}
+              onStartEdit={handleStartRowEdit}
+              onSaveRow={handleSaveEntireRow}
+              onCancelEdit={handleCancelRowEdit}
+            />
           )}
 
           <div
@@ -685,26 +608,22 @@ export default function ExplorerLogsTable({
                 {sortedLogs.map((log) => {
                   const isHighlighted = highlightedRowId === log._id;
                   const isRowEditing = editingRowId === log._id;
+                  const rowCategory = findCategoryForLog(categories, log, selectedCategory);
 
                   const formattedModified = formatLastModified(log);
                   const currentTitle = log.title || '';
                   const draftTitleVal = draftTitles[log._id] ?? currentTitle;
                   const isSavingTitle = savingCellKey === `${log._id}::__title__`;
-                  const hasTitleDraftChange = draftTitleVal !== currentTitle;
                   const editingTitle = isCellEditing(log._id, 'title');
 
                   const currentNotes = log.notes || '';
                   const draftNoteVal = draftNotes[log._id] ?? currentNotes;
                   const isSavingNotes = savingCellKey === `${log._id}::__notes__`;
-                  const hasNotesDraftChange = draftNoteVal !== currentNotes;
                   const editingNotes = isCellEditing(log._id, 'notes');
 
                   const currentTagsDisplay = formatTagsDisplay(log.tags);
                   const draftTagsVal = draftTags[log._id] ?? currentTagsDisplay;
                   const isSavingTags = savingCellKey === `${log._id}::__tags__`;
-                  const hasTagsDraftChange =
-                    parseTagsInput(draftTagsVal).join(',') !==
-                    parseTagsInput(currentTagsDisplay).join(',');
                   const editingTags = isCellEditing(log._id, 'tags');
 
                   const rowPronouncedClass = isRowEditing
@@ -740,63 +659,23 @@ export default function ExplorerLogsTable({
                             <span>Saving...</span>
                           </span>
                         ) : editingTitle ? (
-                          <div
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => e.stopPropagation()}
-                            className="inline-flex items-center gap-1 max-w-[205px]"
-                          >
-                            <input
-                              type="text"
-                              autoFocus={!isRowEditing}
-                              aria-label={`Title for ${currentTitle}`}
-                              value={draftTitleVal}
-                              onChange={(e) => onDraftTitleChange(log._id, e.target.value)}
-                              onBlur={() => {
-                                if (!isRowEditing) {
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'title',
-                                  });
-                                  setActiveCellEditor(null);
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'title',
-                                  });
-                                  if (!isRowEditing) setActiveCellEditor(null);
-                                }
-                                if (e.key === 'Escape') {
-                                  e.preventDefault();
-                                  onDraftTitleChange(log._id, currentTitle);
-                                  setActiveCellEditor(null);
-                                }
-                              }}
-                              style={{ fontSize: '16px' }}
-                              className="min-w-[110px] max-w-[175px] rounded-lg border border-blue-400 bg-white px-2 py-1 font-semibold text-gray-900 focus:outline-none focus:border-blue-600"
-                            />
-                            {!isRowEditing && hasTitleDraftChange && (
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => {
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'title',
-                                  });
-                                  setActiveCellEditor(null);
-                                }}
-                                aria-label={`Save title for ${currentTitle}`}
-                                title="Save title"
-                                className="p-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white shrink-0 cursor-pointer"
-                              >
-                                <Check className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
+                          <ExplorerInlineCellEditor
+                            ariaLabel={`Title for ${currentTitle}`}
+                            value={draftTitleVal}
+                            currentValue={currentTitle}
+                            isRowEditing={isRowEditing}
+                            hasDraftChange={draftTitleVal !== currentTitle}
+                            minWidthClass="min-w-[110px]"
+                            maxWidthClass="max-w-[175px]"
+                            onChange={(val) => onDraftTitleChange(log._id, val)}
+                            onCommit={(override) =>
+                              void commitSingleCell(
+                                { logId: log._id, kind: 'title' },
+                                override
+                              )
+                            }
+                            onCloseEditor={() => setActiveCellEditor(null)}
+                          />
                         ) : (
                           <span
                             onDoubleClick={(e) => openSingleCellEdit(e, log, 'title')}
@@ -808,7 +687,7 @@ export default function ExplorerLogsTable({
                         )}
                       </td>
 
-                      {/* Dynamic Attribute Cells (All in read mode until double-clicked or row-edited) */}
+                      {/* Dynamic Attribute Cells */}
                       {attributeFields.map((field) => {
                         const cellId = `${log._id}::${field.key}`;
                         const { value: rawVal } = resolveLogAttribute(
@@ -819,14 +698,15 @@ export default function ExplorerLogsTable({
                         const draftVal = draftInputs[cellId] ?? currentRaw;
                         const isFilteredField = field.key === selectedFieldKey;
                         const isSaving = savingCellKey === cellId;
-                        const normalizedType = (field.type || '').toLowerCase();
-                        const hasPresetOptions =
-                          Array.isArray(field.options) && field.options.length > 0;
-                        const hasDraftChange = draftVal !== currentRaw;
                         const editingAttr = isCellEditing(
                           log._id,
                           'attribute',
                           field.key
+                        );
+                        const editorMeta = resolveFieldEditorMeta(
+                          rowCategory,
+                          field,
+                          rawVal
                         );
 
                         return (
@@ -851,137 +731,27 @@ export default function ExplorerLogsTable({
                               >
                                 {currentRaw !== '' ? currentRaw : '—'}
                               </span>
-                            ) : hasPresetOptions ? (
-                              <select
-                                onPointerDown={(e) => e.stopPropagation()}
-                                onClick={(e) => e.stopPropagation()}
-                                autoFocus={!isRowEditing}
-                                aria-label={`${field.label} for ${log.title}`}
-                                value={draftVal}
-                                onChange={(e) => {
-                                  const nextOption = e.target.value;
-                                  onDraftInputChange(cellId, nextOption);
-                                  if (!isRowEditing) {
-                                    void onCommitAttribute(log, field, nextOption);
-                                    setActiveCellEditor(null);
-                                  }
-                                }}
-                                onBlur={() => {
-                                  if (!isRowEditing) {
-                                    setActiveCellEditor(null);
-                                  }
-                                }}
-                                style={{ fontSize: '16px' }}
-                                className="rounded-lg border border-blue-400 bg-white px-2.5 py-1 text-gray-900 focus:outline-none focus:border-blue-600 cursor-pointer max-w-[250px]"
-                              >
-                                <option value="">—</option>
-                                {!field.options!.includes(draftVal) &&
-                                  draftVal !== '' && (
-                                    <option value={draftVal}>{draftVal}</option>
-                                  )}
-                                {field.options!.map((opt) => (
-                                  <option key={opt} value={opt}>
-                                    {opt}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : normalizedType === 'boolean' ||
-                              normalizedType === 'checkbox' ? (
-                              <select
-                                onPointerDown={(e) => e.stopPropagation()}
-                                onClick={(e) => e.stopPropagation()}
-                                autoFocus={!isRowEditing}
-                                aria-label={`${field.label} for ${log.title}`}
-                                value={draftVal}
-                                onChange={(e) => {
-                                  const nextBool = e.target.value;
-                                  onDraftInputChange(cellId, nextBool);
-                                  if (!isRowEditing) {
-                                    void onCommitAttribute(log, field, nextBool);
-                                    setActiveCellEditor(null);
-                                  }
-                                }}
-                                onBlur={() => {
-                                  if (!isRowEditing) {
-                                    setActiveCellEditor(null);
-                                  }
-                                }}
-                                style={{ fontSize: '16px' }}
-                                className="rounded-lg border border-blue-400 bg-white px-2.5 py-1 text-gray-900 focus:outline-none focus:border-blue-600 cursor-pointer"
-                              >
-                                <option value="">—</option>
-                                <option value="true">true</option>
-                                <option value="false">false</option>
-                              </select>
                             ) : (
-                              <div
-                                onPointerDown={(e) => e.stopPropagation()}
-                                onClick={(e) => e.stopPropagation()}
-                                className="inline-flex items-center gap-1 max-w-[250px]"
-                              >
-                                <input
-                                  type={
-                                    normalizedType === 'number'
-                                      ? 'number'
-                                      : normalizedType === 'date'
-                                      ? 'date'
-                                      : 'text'
-                                  }
-                                  autoFocus={!isRowEditing}
-                                  aria-label={`${field.label} for ${log.title}`}
-                                  value={draftVal}
-                                  onChange={(e) =>
-                                    onDraftInputChange(cellId, e.target.value)
-                                  }
-                                  onBlur={() => {
-                                    if (!isRowEditing) {
-                                      void commitSingleCell({
-                                        logId: log._id,
-                                        kind: 'attribute',
-                                        fieldKey: field.key,
-                                      });
-                                      setActiveCellEditor(null);
-                                    }
-                                  }}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      void commitSingleCell({
-                                        logId: log._id,
-                                        kind: 'attribute',
-                                        fieldKey: field.key,
-                                      });
-                                      if (!isRowEditing) setActiveCellEditor(null);
-                                    }
-                                    if (e.key === 'Escape') {
-                                      e.preventDefault();
-                                      onDraftInputChange(cellId, currentRaw);
-                                      setActiveCellEditor(null);
-                                    }
-                                  }}
-                                  style={{ fontSize: '16px' }}
-                                  className="min-w-[92px] max-w-[220px] rounded-lg border border-blue-400 bg-white px-2.5 py-1 text-gray-900 focus:outline-none focus:border-blue-600"
-                                />
-                                {!isRowEditing && hasDraftChange && (
-                                  <button
-                                    type="button"
-                                    onMouseDown={(e) => e.preventDefault()}
-                                    onClick={() => {
-                                      void commitSingleCell({
-                                        logId: log._id,
-                                        kind: 'attribute',
-                                        fieldKey: field.key,
-                                      });
-                                      setActiveCellEditor(null);
-                                    }}
-                                    aria-label={`Save ${field.label} for ${log.title}`}
-                                    title="Save value"
-                                    className="p-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white shrink-0 cursor-pointer"
-                                  >
-                                    <Check className="w-4 h-4" />
-                                  </button>
-                                )}
-                              </div>
+                              <ExplorerInlineCellEditor
+                                ariaLabel={`${field.label} for ${log.title}`}
+                                value={draftVal}
+                                currentValue={currentRaw}
+                                editorMeta={editorMeta}
+                                isRowEditing={isRowEditing}
+                                hasDraftChange={draftVal !== currentRaw}
+                                onChange={(val) => onDraftInputChange(cellId, val)}
+                                onCommit={(override) =>
+                                  void commitSingleCell(
+                                    {
+                                      logId: log._id,
+                                      kind: 'attribute',
+                                      fieldKey: field.key,
+                                    },
+                                    override
+                                  )
+                                }
+                                onCloseEditor={() => setActiveCellEditor(null)}
+                              />
                             )}
                           </td>
                         );
@@ -999,66 +769,24 @@ export default function ExplorerLogsTable({
                             <span>Saving...</span>
                           </span>
                         ) : editingNotes ? (
-                          <div
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => e.stopPropagation()}
-                            className="inline-flex items-center gap-1 max-w-[280px]"
-                          >
-                            <input
-                              type="text"
-                              autoFocus={!isRowEditing}
-                              aria-label={`Notes for ${log.title}`}
-                              placeholder="Add notes..."
-                              value={draftNoteVal}
-                              onChange={(e) =>
-                                onDraftNotesChange(log._id, e.target.value)
-                              }
-                              onBlur={() => {
-                                if (!isRowEditing) {
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'notes',
-                                  });
-                                  setActiveCellEditor(null);
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'notes',
-                                  });
-                                  if (!isRowEditing) setActiveCellEditor(null);
-                                }
-                                if (e.key === 'Escape') {
-                                  e.preventDefault();
-                                  onDraftNotesChange(log._id, currentNotes);
-                                  setActiveCellEditor(null);
-                                }
-                              }}
-                              style={{ fontSize: '16px' }}
-                              className="min-w-[130px] max-w-[245px] rounded-lg border border-blue-400 bg-white px-2.5 py-1 text-gray-900 focus:outline-none focus:border-blue-600"
-                            />
-                            {!isRowEditing && hasNotesDraftChange && (
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => {
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'notes',
-                                  });
-                                  setActiveCellEditor(null);
-                                }}
-                                aria-label={`Save notes for ${log.title}`}
-                                title="Save notes"
-                                className="p-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white shrink-0 cursor-pointer"
-                              >
-                                <Check className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
+                          <ExplorerInlineCellEditor
+                            ariaLabel={`Notes for ${log.title}`}
+                            placeholder="Add notes..."
+                            value={draftNoteVal}
+                            currentValue={currentNotes}
+                            isRowEditing={isRowEditing}
+                            hasDraftChange={draftNoteVal !== currentNotes}
+                            minWidthClass="min-w-[130px]"
+                            maxWidthClass="max-w-[245px]"
+                            onChange={(val) => onDraftNotesChange(log._id, val)}
+                            onCommit={(override) =>
+                              void commitSingleCell(
+                                { logId: log._id, kind: 'notes' },
+                                override
+                              )
+                            }
+                            onCloseEditor={() => setActiveCellEditor(null)}
+                          />
                         ) : (
                           <span
                             onDoubleClick={(e) => openSingleCellEdit(e, log, 'notes')}
@@ -1082,64 +810,27 @@ export default function ExplorerLogsTable({
                             <span>Saving...</span>
                           </span>
                         ) : editingTags ? (
-                          <div
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => e.stopPropagation()}
-                            className="inline-flex items-center gap-1 max-w-[260px]"
-                          >
-                            <input
-                              type="text"
-                              autoFocus={!isRowEditing}
-                              aria-label={`Tags for ${log.title}`}
-                              placeholder="tag1, tag2..."
-                              value={draftTagsVal}
-                              onChange={(e) => onDraftTagsChange(log._id, e.target.value)}
-                              onBlur={() => {
-                                if (!isRowEditing) {
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'tags',
-                                  });
-                                  setActiveCellEditor(null);
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'tags',
-                                  });
-                                  if (!isRowEditing) setActiveCellEditor(null);
-                                }
-                                if (e.key === 'Escape') {
-                                  e.preventDefault();
-                                  onDraftTagsChange(log._id, currentTagsDisplay);
-                                  setActiveCellEditor(null);
-                                }
-                              }}
-                              style={{ fontSize: '16px' }}
-                              className="min-w-[120px] max-w-[225px] rounded-lg border border-blue-400 bg-white px-2.5 py-1 text-gray-900 focus:outline-none focus:border-blue-600"
-                            />
-                            {!isRowEditing && hasTagsDraftChange && (
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.preventDefault()}
-                                onClick={() => {
-                                  void commitSingleCell({
-                                    logId: log._id,
-                                    kind: 'tags',
-                                  });
-                                  setActiveCellEditor(null);
-                                }}
-                                aria-label={`Save tags for ${log.title}`}
-                                title="Save tags"
-                                className="p-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white shrink-0 cursor-pointer"
-                              >
-                                <Check className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
+                          <ExplorerInlineCellEditor
+                            ariaLabel={`Tags for ${log.title}`}
+                            placeholder="tag1, tag2..."
+                            value={draftTagsVal}
+                            currentValue={currentTagsDisplay}
+                            isRowEditing={isRowEditing}
+                            hasDraftChange={
+                              parseTagsInput(draftTagsVal).join(',') !==
+                              parseTagsInput(currentTagsDisplay).join(',')
+                            }
+                            minWidthClass="min-w-[120px]"
+                            maxWidthClass="max-w-[225px]"
+                            onChange={(val) => onDraftTagsChange(log._id, val)}
+                            onCommit={(override) =>
+                              void commitSingleCell(
+                                { logId: log._id, kind: 'tags' },
+                                override
+                              )
+                            }
+                            onCloseEditor={() => setActiveCellEditor(null)}
+                          />
                         ) : (
                           <span
                             onDoubleClick={(e) => openSingleCellEdit(e, log, 'tags')}

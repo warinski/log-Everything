@@ -1,13 +1,13 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { LogItem } from '@/components/LogCard';
-import { updateLog } from '@/lib/actions/logActions';
+import { useUndoToast } from '@/components/UndoToastProvider';
+import { createLog, deleteLog, updateLog } from '@/lib/actions/logActions';
 import {
   ALL_VALUES_SENTINEL,
   buildSuggestedExplorerViewName,
-  coerceFieldValue,
   ExplorerFieldOption,
   ExplorerSortConfig,
   ExplorerViewSaveConfig,
@@ -20,16 +20,25 @@ import {
   pickPreferredFieldKey,
   resolveLogAttribute,
 } from '@/lib/analytics/fieldValueExplorer';
+import {
+  coerceByEditorKind,
+  FieldEditorKind,
+  FieldEditorMeta,
+  getNormalizedOptions,
+  resolveFieldEditorMeta,
+} from '@/lib/analytics/fieldEditorMeta';
 import ExplorerFilterBar from '@/components/analytics/ExplorerFilterBar';
 import ExplorerLogsTable from '@/components/analytics/ExplorerLogsTable';
 
-export type { ExplorerFieldOption };
+export type { ExplorerFieldOption, FieldEditorKind, FieldEditorMeta };
 
 interface FieldValueExplorerProps {
   userId: string;
   categories: any[];
   logs: LogItem[];
   onLogUpdated?: (updatedLog: LogItem) => void;
+  onDeleteLog?: (id: string) => Promise<void> | void;
+  onRefreshLogs?: () => Promise<void> | void;
   onSaveExplorerView?: (config: ExplorerViewSaveConfig) => void;
 }
 
@@ -40,13 +49,85 @@ const SORTABLE_META_COLUMNS = new Set([
   '__last_modified__',
 ]);
 
+function normalizeLookupKey(val?: string): string {
+  if (!val) return '';
+  return String(val)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function getLocalDateString(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function refreshDateAttributesForLogAgain(
+  sourceLog: LogItem,
+  category: any
+): Record<string, any> {
+  const attrs = sourceLog.attributes ? { ...sourceLog.attributes } : {};
+  const categoryFields: any[] = Array.isArray(category?.fields) ? category.fields : [];
+
+  const dateFieldKeys = new Set<string>();
+  categoryFields.forEach((field) => {
+    const fieldType = field.fieldType || field.type;
+    if (fieldType === 'date') {
+      if (field.name) dateFieldKeys.add(field.name);
+      if (field.label) {
+        dateFieldKeys.add(normalizeLookupKey(field.label));
+      }
+    }
+  });
+
+  const todayStr = getLocalDateString();
+
+  Object.keys(attrs).forEach((key) => {
+    const val = attrs[key];
+    const normalizedKey = normalizeLookupKey(key);
+    const isDateField =
+      dateFieldKeys.has(key) ||
+      dateFieldKeys.has(normalizedKey) ||
+      (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim()));
+
+    if (isDateField) {
+      attrs[key] = todayStr;
+    }
+  });
+
+  return attrs;
+}
+
+function findMatchingCategoryField(category: any, field: ExplorerFieldOption): any {
+  const fields: any[] = Array.isArray(category?.fields) ? category.fields : [];
+  const targetKeys = new Set(
+    [field.key, field.label, ...(field.aliases || [])]
+      .map(normalizeLookupKey)
+      .filter(Boolean)
+  );
+
+  return fields.find((f) => {
+    const candidates = [f?.key, f?.name, f?.label]
+      .map(normalizeLookupKey)
+      .filter(Boolean);
+    return candidates.some((c) => targetKeys.has(c));
+  });
+}
+
 export default function FieldValueExplorer({
   userId,
   categories,
   logs,
   onLogUpdated,
+  onDeleteLog,
+  onRefreshLogs,
   onSaveExplorerView,
 }: FieldValueExplorerProps) {
+  const { showUndoToast } = useUndoToast();
+
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('');
   const [selectedFieldKey, setSelectedFieldKey] = useState<string>('');
   const [selectedValue, setSelectedValue] = useState<string>('');
@@ -77,10 +158,31 @@ export default function FieldValueExplorer({
     );
   }, [logs, selectedCategoryId]);
 
-  const availableFields = useMemo(
-    () => getAvailableExplorerFields(selectedCategoryObj, categoryLogs),
-    [selectedCategoryObj, categoryLogs]
-  );
+  const availableFields = useMemo(() => {
+    const rawFields = getAvailableExplorerFields(selectedCategoryObj, categoryLogs);
+    return rawFields.map((field) => {
+      if ((field.kind || 'attribute') !== 'attribute') return field;
+      const schema = findMatchingCategoryField(selectedCategoryObj, field);
+      const schemaOptions = getNormalizedOptions(
+        schema?.options ?? schema?.optionsString
+      );
+      const resolvedType =
+        schema?.fieldType ||
+        schema?.type ||
+        field.type ||
+        (schemaOptions.length > 0 ? 'select' : undefined);
+      const mergedOptions =
+        schemaOptions.length > 0
+          ? schemaOptions
+          : getNormalizedOptions(field.options);
+
+      return {
+        ...field,
+        type: resolvedType,
+        options: mergedOptions.length > 0 ? mergedOptions : field.options,
+      };
+    });
+  }, [selectedCategoryObj, categoryLogs]);
 
   useEffect(() => {
     if (availableFields.length === 0) {
@@ -235,8 +337,16 @@ export default function FieldValueExplorer({
   ) => {
     if (savingCellKey) return;
     const cellId = `${log._id}::${field.key}`;
-    const coerced = coerceFieldValue(nextRawValue, field.type);
-    const { attrKey } = resolveLogAttribute(log.attributes, field);
+    const { attrKey, value: currentAttrValue } = resolveLogAttribute(
+      log.attributes,
+      field
+    );
+    const editorMeta = resolveFieldEditorMeta(
+      selectedCategoryObj,
+      field,
+      currentAttrValue
+    );
+    const coerced = coerceByEditorKind(nextRawValue, editorMeta, field.type);
     const updatedAttributes = {
       ...(log.attributes || {}),
       [attrKey || field.key]: coerced,
@@ -317,6 +427,106 @@ export default function FieldValueExplorer({
     }
   };
 
+  const handleLogAgain = useCallback(
+    async (targetLog: LogItem) => {
+      const resolvedUserId = userId || targetLog.userId;
+      const rawCategoryId =
+        typeof targetLog.categoryId === 'object' && targetLog.categoryId !== null
+          ? (targetLog.categoryId as any)._id ||
+            (targetLog.categoryId as any).id ||
+            String(targetLog.categoryId)
+          : targetLog.categoryId;
+
+      const matchingCategory =
+        categories.find((c) => String(c._id) === String(rawCategoryId)) ||
+        selectedCategoryObj;
+
+      setFeedbackMessage(null);
+      try {
+        const created = await createLog({
+          userId: resolvedUserId,
+          categoryId: rawCategoryId || undefined,
+          categoryName: targetLog.categoryName,
+          categoryIcon: targetLog.categoryIcon,
+          categoryColor: targetLog.categoryColor,
+          title: targetLog.title,
+          notes: targetLog.notes || '',
+          tags: Array.isArray(targetLog.tags) ? [...targetLog.tags] : [],
+          attributes: refreshDateAttributesForLogAgain(targetLog, matchingCategory),
+          timestamp: new Date(),
+        });
+
+        if (created) {
+          onLogUpdated?.(created);
+        }
+        await onRefreshLogs?.();
+        setFeedbackMessage(`Logged "${targetLog.title}" again.`);
+      } catch (error) {
+        console.error('Failed to log again:', error);
+        setFeedbackMessage('Could not log entry again. Please try again.');
+      }
+    },
+    [userId, categories, selectedCategoryObj, onLogUpdated, onRefreshLogs]
+  );
+
+  const handleDelete = useCallback(
+    async (id: string) => {
+      const deletedSnapshot = logs.find((log) => log._id === id);
+      const resolvedUserId = userId || deletedSnapshot?.userId || '';
+      setFeedbackMessage(null);
+
+      try {
+        if (onDeleteLog) {
+          await onDeleteLog(id);
+        } else if (resolvedUserId) {
+          await deleteLog(id, resolvedUserId);
+        }
+
+        await onRefreshLogs?.();
+
+        if (deletedSnapshot && resolvedUserId) {
+          const rawCategoryId =
+            typeof deletedSnapshot.categoryId === 'object' &&
+            deletedSnapshot.categoryId !== null
+              ? (deletedSnapshot.categoryId as any)._id ||
+                (deletedSnapshot.categoryId as any).id ||
+                String(deletedSnapshot.categoryId)
+              : deletedSnapshot.categoryId;
+
+          showUndoToast({
+            message: `Deleted "${deletedSnapshot.title || 'log'}"`,
+            onUndo: async () => {
+              const restored = await createLog({
+                userId: resolvedUserId,
+                categoryId: rawCategoryId || undefined,
+                categoryName: deletedSnapshot.categoryName,
+                categoryIcon: deletedSnapshot.categoryIcon,
+                categoryColor: deletedSnapshot.categoryColor,
+                title: deletedSnapshot.title,
+                notes: deletedSnapshot.notes || '',
+                tags: Array.isArray(deletedSnapshot.tags)
+                  ? [...deletedSnapshot.tags]
+                  : [],
+                attributes: deletedSnapshot.attributes || {},
+                timestamp: deletedSnapshot.timestamp
+                  ? new Date(deletedSnapshot.timestamp)
+                  : undefined,
+              });
+              if (restored) {
+                onLogUpdated?.(restored);
+              }
+              await onRefreshLogs?.();
+            },
+          });
+        }
+      } catch (error) {
+        console.error('Failed to delete log:', error);
+        setFeedbackMessage('Could not delete log entry. Please try again.');
+      }
+    },
+    [logs, userId, onDeleteLog, onRefreshLogs, showUndoToast, onLogUpdated]
+  );
+
   const suggestedViewName = useMemo(
     () =>
       buildSuggestedExplorerViewName(
@@ -364,6 +574,8 @@ export default function FieldValueExplorer({
       <div>
         <ExplorerLogsTable
           userId={userId}
+          categories={categories}
+          selectedCategory={selectedCategoryObj}
           sortedLogs={sortedLogs}
           activeField={activeField}
           selectedFieldKey={selectedFieldKey}
@@ -393,6 +605,9 @@ export default function FieldValueExplorer({
           }
           onCommitTags={commitInlineTagsUpdate}
           savingCellKey={savingCellKey}
+          onDeleteLog={handleDelete}
+          onLogAgain={handleLogAgain}
+          onRefreshLogs={onRefreshLogs}
         />
       </div>
     </section>

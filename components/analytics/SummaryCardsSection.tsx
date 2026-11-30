@@ -245,7 +245,7 @@ export default function SummaryCardsSection({
             className="h-7 px-2.5 rounded-lg bg-white border border-blue-100 hover:bg-blue-50/70 text-gray-700 text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 shadow-2xs"
           >
             <LayoutGrid className="w-3.5 h-3.5 text-blue-600" />
-            <span>Cards</span>
+            <span>Options</span>
             {effectiveHiddenKeys.length > 0 && (
               <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-blue-100 text-blue-700">
                 {CARD_OPTIONS.length - effectiveHiddenKeys.length}/{CARD_OPTIONS.length}

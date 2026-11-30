@@ -3,7 +3,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Download, FileSpreadsheet, FileJson, Eye, EyeOff, BarChart3 } from 'lucide-react';
-import { getFilteredLogs } from '@/lib/actions/logActions';
+import { createLog, deleteLog, getFilteredLogs, updateLog } from '@/lib/actions/logActions';
 import { getUserCategories } from '@/lib/actions/categoryActions';
 import {
   getSavedViews,
@@ -15,10 +15,12 @@ import {
 } from '@/lib/actions/savedViewActions';
 import { LogItem } from '@/components/LogCard';
 import { CategoryTemplate } from '@/components/LogModal';
+import { useUndoToast } from '@/components/UndoToastProvider';
 import SavedViewsBar from '@/components/analytics/SavedViewsBar';
 import AnalyticsFilters from '@/components/analytics/AnalyticsFilters';
 import SummaryCardsSection from '@/components/analytics/SummaryCardsSection';
-import AnalyticsDataTable, { SortConfig } from '@/components/analytics/AnalyticsDataTable';
+import ExplorerLogsTable from '@/components/analytics/ExplorerLogsTable';
+import { SortConfig } from '@/components/analytics/AnalyticsDataTable';
 import CardExpandModal from '@/components/analytics/CardExpandModal';
 import ExpandedCardContent, {
   ExpandedCardTarget,
@@ -31,6 +33,16 @@ import {
   buildPieSlices,
   parseNumeric,
 } from '@/lib/analytics/aggregations';
+import {
+  ExplorerFieldOption,
+  ExplorerSortConfig,
+  formatTagsDisplay,
+  getAvailableExplorerFields,
+  normalizeFieldValue,
+  parseTagsInput,
+  resolveLogAttribute,
+} from '@/lib/analytics/fieldValueExplorer';
+import { coerceByEditorKind, resolveFieldEditorMeta } from '@/lib/analytics/fieldEditorMeta';
 import { TrendGranularity } from '@/lib/analytics/timelineTrend';
 
 interface AnalyticsClientProps {
@@ -41,6 +53,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   const searchParams = useSearchParams();
   const requestedViewId = searchParams.get('view');
   const appliedQueryViewIdRef = useRef<string | null>(null);
+  const { showUndoToast } = useUndoToast();
 
   const [categories, setCategories] = useState<CategoryTemplate[]>([]);
   const [logs, setLogs] = useState<LogItem[]>([]);
@@ -67,13 +80,16 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
 
   const [selectedPieFieldKey, setSelectedPieFieldKey] = useState<string>('');
   const [showDataTable, setShowDataTable] = useState<boolean>(false);
-  const [currentPage, setCurrentPage] = useState<number>(1);
-  const rowsPerPage = 10;
-  const [selectedRowId, setSelectedRowId] = useState<string | null>(null);
-  const [columnWidths, setColumnWidths] = useState<Record<string, number>>({});
   const [sortConfigs, setSortConfigs] = useState<SortConfig[]>([
     { key: 'timestamp', direction: 'desc' },
   ]);
+
+  // Inline edit draft & save state for ExplorerLogsTable
+  const [draftTitles, setDraftTitles] = useState<Record<string, string>>({});
+  const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
+  const [draftNotes, setDraftNotes] = useState<Record<string, string>>({});
+  const [draftTags, setDraftTags] = useState<Record<string, string>>({});
+  const [savingCellKey, setSavingCellKey] = useState<string | null>(null);
 
   const invalidateActiveView = useCallback(() => {
     setActiveViewId(null);
@@ -208,7 +224,6 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     setBreakdownFieldKey(view.breakdownFieldKey || '');
     setBreakdownMetricKey(view.breakdownMetricKey || '');
     setHiddenCardKeys(Array.isArray(view.hiddenCardKeys) ? view.hiddenCardKeys : []);
-    setCurrentPage(1);
     setActiveViewId(view.id);
     setLastAppliedViewId(view.id);
   }, []);
@@ -319,10 +334,6 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     });
   }, [logs, selectedCategories, searchQuery, dateFrom, dateTo, getLogEffectiveDate]);
 
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [selectedCategories, searchQuery, dateFrom, dateTo]);
-
   const dynamicColumns = useMemo(
     () =>
       discoverDynamicColumns(
@@ -333,6 +344,23 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
       ),
     [singleCategoryObj, selectedCategories, categories, filteredLogs]
   );
+
+  // Build ExplorerFieldOption[] for attribute columns so ExplorerLogsTable works identically
+  const explorerAttributeFields: ExplorerFieldOption[] = useMemo(() => {
+    const fromExplorer = getAvailableExplorerFields(
+      singleCategoryObj,
+      filteredLogs,
+      categories
+    ).filter((f) => (f.kind || 'attribute') === 'attribute');
+    if (fromExplorer.length > 0) return fromExplorer;
+
+    return dynamicColumns.map((col) => ({
+      key: col.key,
+      label: col.label,
+      kind: 'attribute' as const,
+      type: col.type,
+    }));
+  }, [singleCategoryObj, filteredLogs, categories, dynamicColumns]);
 
   const getCellValue = useCallback(
     (log: any, colKey: string) => {
@@ -367,6 +395,47 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     });
   };
 
+  // Bridge ExplorerLogsTable's single-column toggleSort onto sortConfigs
+  const handleExplorerToggleSort = useCallback(
+    (columnKey: string) => {
+      invalidateActiveView();
+      const mappedKey =
+        columnKey === '__title__'
+          ? 'title'
+          : columnKey === '__tags__'
+          ? 'tags'
+          : columnKey === '__last_modified__'
+          ? 'timestamp'
+          : columnKey;
+
+      setSortConfigs((prev) => {
+        const current = prev[0];
+        if (!current || current.key !== mappedKey) {
+          return [{ key: mappedKey, direction: 'asc' }];
+        }
+        if (current.direction === 'asc') {
+          return [{ key: mappedKey, direction: 'desc' }];
+        }
+        return [{ key: 'timestamp', direction: 'desc' }];
+      });
+    },
+    [invalidateActiveView]
+  );
+
+  const explorerSortConfig: ExplorerSortConfig | null = useMemo(() => {
+    const primary = sortConfigs[0];
+    if (!primary) return null;
+    const mappedColKey =
+      primary.key === 'title'
+        ? '__title__'
+        : primary.key === 'tags'
+        ? '__tags__'
+        : primary.key === 'timestamp'
+        ? '__last_modified__'
+        : primary.key;
+    return { columnKey: mappedColKey, direction: primary.direction };
+  }, [sortConfigs]);
+
   const sortedLogs = useMemo(() => {
     const copy = [...filteredLogs];
     copy.sort((a, b) => {
@@ -393,52 +462,223 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     return copy;
   }, [filteredLogs, sortConfigs, getCellValue]);
 
-  const totalPages = Math.ceil(sortedLogs.length / rowsPerPage) || 1;
-  const paginatedLogs = useMemo(() => {
-    const start = (currentPage - 1) * rowsPerPage;
-    return sortedLogs.slice(start, start + rowsPerPage);
-  }, [sortedLogs, currentPage]);
+  // Keep draft maps synced with visible sortedLogs & explorerAttributeFields
+  useEffect(() => {
+    if (sortedLogs.length === 0) return;
+    setDraftTitles((prev) => {
+      const next = { ...prev };
+      for (const log of sortedLogs) {
+        if (!(log._id in next)) next[log._id] = log.title || '';
+      }
+      return next;
+    });
+    setDraftInputs((prev) => {
+      const next = { ...prev };
+      for (const log of sortedLogs) {
+        for (const field of explorerAttributeFields) {
+          const cellId = `${log._id}::${field.key}`;
+          if (!(cellId in next)) {
+            next[cellId] = normalizeFieldValue(
+              resolveLogAttribute(log.attributes, field).value
+            );
+          }
+        }
+      }
+      return next;
+    });
+    setDraftNotes((prev) => {
+      const next = { ...prev };
+      for (const log of sortedLogs) {
+        if (!(log._id in next)) next[log._id] = log.notes || '';
+      }
+      return next;
+    });
+    setDraftTags((prev) => {
+      const next = { ...prev };
+      for (const log of sortedLogs) {
+        if (!(log._id in next)) next[log._id] = formatTagsDisplay(log.tags);
+      }
+      return next;
+    });
+  }, [sortedLogs, explorerAttributeFields]);
+
+  const handleLogUpdated = useCallback((mergedLog: LogItem) => {
+    setLogs((prev) =>
+      prev.map((item) => (item._id === mergedLog._id ? { ...item, ...mergedLog } : item))
+    );
+  }, []);
+
+  const handleDeleteLog = useCallback(
+    async (id: string) => {
+      const deletedSnapshot = logs.find((log: any) => String(log._id) === String(id));
+      const resolvedUserId = userId || deletedSnapshot?.userId || '';
+
+      try {
+        if (resolvedUserId) {
+          await deleteLog(id, resolvedUserId);
+        }
+        setLogs((prev: any[]) => prev.filter((log) => String(log._id) !== String(id)));
+
+        if (deletedSnapshot && resolvedUserId) {
+          const rawCategoryId =
+            typeof deletedSnapshot.categoryId === 'object' &&
+            deletedSnapshot.categoryId !== null
+              ? (deletedSnapshot.categoryId as any)._id ||
+                (deletedSnapshot.categoryId as any).id ||
+                String(deletedSnapshot.categoryId)
+              : deletedSnapshot.categoryId;
+
+          showUndoToast({
+            message: `Deleted "${deletedSnapshot.title || 'log'}"`,
+            onUndo: async () => {
+              const restored = await createLog({
+                userId: resolvedUserId,
+                categoryId: rawCategoryId || undefined,
+                categoryName: deletedSnapshot.categoryName,
+                categoryIcon: deletedSnapshot.categoryIcon,
+                categoryColor: deletedSnapshot.categoryColor,
+                title: deletedSnapshot.title,
+                notes: deletedSnapshot.notes || '',
+                tags: Array.isArray(deletedSnapshot.tags)
+                  ? [...deletedSnapshot.tags]
+                  : [],
+                attributes: deletedSnapshot.attributes || {},
+                timestamp: deletedSnapshot.timestamp
+                  ? new Date(deletedSnapshot.timestamp)
+                  : undefined,
+              });
+              if (restored) {
+                setLogs((prev: any[]) => [restored, ...prev]);
+              }
+              await loadData();
+            },
+          });
+        }
+      } catch (err) {
+        console.error('Failed to delete log in analytics:', err);
+      }
+    },
+    [logs, userId, showUndoToast, loadData]
+  );
+
+  const commitInlineTitleUpdate = useCallback(
+    async (log: LogItem, nextTitleValue: string) => {
+      if (savingCellKey) return;
+      const trimmed = nextTitleValue.trim();
+      if (!trimmed) return;
+      setSavingCellKey(`${log._id}::__title__`);
+      try {
+        const updated = await updateLog(log._id, userId, { title: trimmed });
+        const mergedLog: LogItem = {
+          ...log,
+          ...(updated || {}),
+          title: updated?.title ?? trimmed,
+        };
+        setDraftTitles((prev) => ({ ...prev, [log._id]: mergedLog.title || '' }));
+        handleLogUpdated(mergedLog);
+      } catch (err) {
+        console.error('Failed to update title inline:', err);
+      } finally {
+        setSavingCellKey(null);
+      }
+    },
+    [savingCellKey, userId, handleLogUpdated]
+  );
+
+  const commitInlineFieldUpdate = useCallback(
+    async (log: LogItem, field: ExplorerFieldOption, nextRawValue: string) => {
+      if (savingCellKey) return;
+      const cellId = `${log._id}::${field.key}`;
+      const rowCategory =
+        singleCategoryObj ||
+        categories.find((c) => log.categoryId && String(c._id) === String(log.categoryId));
+      const { attrKey, value: currentAttrValue } = resolveLogAttribute(
+        log.attributes,
+        field
+      );
+      const editorMeta = resolveFieldEditorMeta(rowCategory, field, currentAttrValue);
+      const coerced = coerceByEditorKind(nextRawValue, editorMeta, field.type);
+      const updatedAttributes = {
+        ...(log.attributes || {}),
+        [attrKey || field.key]: coerced,
+      };
+
+      setSavingCellKey(cellId);
+      try {
+        const updated = await updateLog(log._id, userId, {
+          attributes: updatedAttributes,
+        });
+        const mergedLog: LogItem = {
+          ...log,
+          ...(updated || {}),
+          attributes: updated?.attributes ?? updatedAttributes,
+        };
+        setDraftInputs((prev) => ({
+          ...prev,
+          [cellId]: normalizeFieldValue(
+            resolveLogAttribute(mergedLog.attributes, field).value
+          ),
+        }));
+        handleLogUpdated(mergedLog);
+      } catch (err) {
+        console.error('Failed to update field inline:', err);
+      } finally {
+        setSavingCellKey(null);
+      }
+    },
+    [savingCellKey, singleCategoryObj, categories, userId, handleLogUpdated]
+  );
+
+  const commitInlineNotesUpdate = useCallback(
+    async (log: LogItem, nextNotesValue: string) => {
+      if (savingCellKey) return;
+      setSavingCellKey(`${log._id}::__notes__`);
+      try {
+        const updated = await updateLog(log._id, userId, { notes: nextNotesValue });
+        const mergedLog: LogItem = {
+          ...log,
+          ...(updated || {}),
+          notes: updated?.notes ?? nextNotesValue,
+        };
+        setDraftNotes((prev) => ({ ...prev, [log._id]: mergedLog.notes || '' }));
+        handleLogUpdated(mergedLog);
+      } catch (err) {
+        console.error('Failed to update notes inline:', err);
+      } finally {
+        setSavingCellKey(null);
+      }
+    },
+    [savingCellKey, userId, handleLogUpdated]
+  );
+
+  const commitInlineTagsUpdate = useCallback(
+    async (log: LogItem, nextTagsRaw: string) => {
+      if (savingCellKey) return;
+      const parsedTags = parseTagsInput(nextTagsRaw);
+      setSavingCellKey(`${log._id}::__tags__`);
+      try {
+        const updated = await updateLog(log._id, userId, { tags: parsedTags });
+        const mergedLog: LogItem = {
+          ...log,
+          ...(updated || {}),
+          tags: Array.isArray(updated?.tags) ? updated.tags : parsedTags,
+        };
+        setDraftTags((prev) => ({
+          ...prev,
+          [log._id]: formatTagsDisplay(mergedLog.tags),
+        }));
+        handleLogUpdated(mergedLog);
+      } catch (err) {
+        console.error('Failed to update tags inline:', err);
+      } finally {
+        setSavingCellKey(null);
+      }
+    },
+    [savingCellKey, userId, handleLogUpdated]
+  );
 
   const showCategoryColumn = selectedCategories.length !== 1;
   const isMultiCategoryScope = selectedCategories.length !== 1;
-
-  useEffect(() => {
-    const calculated: Record<string, number> = {};
-    const measureTextLength = (str: string) => Math.max(110, str.length * 9 + 45);
-
-    if (showCategoryColumn) {
-      let maxLen = 'Category'.length;
-      filteredLogs.forEach((l: any) => {
-        const catName = l.categoryName || 'General';
-        if (catName.length > maxLen) maxLen = catName.length;
-      });
-      calculated['category'] = measureTextLength('A'.repeat(maxLen));
-    }
-
-    let titleMax = 'Title'.length;
-    filteredLogs.forEach((l: any) => {
-      if ((l.title || '').length > titleMax) titleMax = (l.title || '').length;
-    });
-    calculated['title'] = measureTextLength('A'.repeat(titleMax));
-
-    dynamicColumns.forEach((col) => {
-      let maxLen = col.label.length;
-      filteredLogs.forEach((l: any) => {
-        const val = String(l.attributes?.[col.key] ?? '');
-        if (val.length > maxLen) maxLen = val.length;
-      });
-      calculated[col.key] = measureTextLength('A'.repeat(maxLen));
-    });
-
-    let tagsMax = 'Tags'.length;
-    filteredLogs.forEach((l: any) => {
-      const tagsStr = (l.tags || []).join(', ');
-      if (tagsStr.length > tagsMax) tagsMax = tagsStr.length;
-    });
-    calculated['tags'] = measureTextLength('A'.repeat(tagsMax));
-    calculated['timestamp'] = 180;
-    setColumnWidths(calculated);
-  }, [filteredLogs, dynamicColumns, showCategoryColumn]);
 
   const aggregates = useMemo(
     () => computeAggregates(dynamicColumns, filteredLogs),
@@ -539,38 +779,6 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
       getLogTimestamp,
     });
   };
-
-  const handleResizeMouseDown = (key: string, e: React.MouseEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = columnWidths[key] || 160;
-
-    const onMouseMove = (moveEvent: MouseEvent) => {
-      setColumnWidths((prev) => ({
-        ...prev,
-        [key]: Math.max(90, startWidth + (moveEvent.clientX - startX)),
-      }));
-    };
-
-    const onMouseUp = () => {
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
-    };
-
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
-  };
-
-  const tableColumns = useMemo(() => {
-    const cols: Array<{ key: string; label: string; type?: string }> = [
-      { key: 'title', label: 'Title' },
-    ];
-    if (showCategoryColumn) cols.push({ key: 'category', label: 'Category' });
-    dynamicColumns.forEach((c) => cols.push(c));
-    cols.push({ key: 'tags', label: 'Tags' });
-    cols.push({ key: 'timestamp', label: 'Last Modified' });
-    return cols;
-  }, [showCategoryColumn, dynamicColumns]);
 
   const resetSortToTimestamp = () =>
     setSortConfigs([{ key: 'timestamp', direction: 'desc' }]);
@@ -729,27 +937,48 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         </button>
       </div>
 
-      {showDataTable && (
-        <AnalyticsDataTable
-          isLoading={isLoading}
-          totalFilteredCount={sortedLogs.length}
-          currentPage={currentPage}
-          totalPages={totalPages}
-          rowsPerPage={rowsPerPage}
-          onPageChange={setCurrentPage}
-          paginatedLogs={paginatedLogs}
-          tableColumns={tableColumns}
-          columnWidths={columnWidths}
-          sortConfigs={sortConfigs}
-          onSort={handleSort}
-          onResizeMouseDown={handleResizeMouseDown}
-          selectedRowId={selectedRowId}
-          onToggleSelectRow={(id) =>
-            setSelectedRowId((prev) => (prev === id ? null : id))
-          }
-          getLogTimestamp={getLogTimestamp}
-        />
-      )}
+      {showDataTable &&
+        (isLoading ? (
+          <div className="rounded-xl border border-dashed border-gray-200 p-6 text-center text-sm text-gray-500">
+            Loading matching logs...
+          </div>
+        ) : (
+          <ExplorerLogsTable
+            userId={userId}
+            categories={categories}
+            selectedCategory={singleCategoryObj}
+            sortedLogs={sortedLogs}
+            activeField={null}
+            selectedFieldKey=""
+            attributeFields={explorerAttributeFields}
+            sortConfig={explorerSortConfig}
+            onToggleSort={handleExplorerToggleSort}
+            onClearSort={resetSortToTimestamp}
+            draftTitles={draftTitles}
+            onDraftTitleChange={(logId, val) =>
+              setDraftTitles((prev) => ({ ...prev, [logId]: val }))
+            }
+            onCommitTitle={commitInlineTitleUpdate}
+            draftInputs={draftInputs}
+            onDraftInputChange={(cellId, val) =>
+              setDraftInputs((prev) => ({ ...prev, [cellId]: val }))
+            }
+            onCommitAttribute={commitInlineFieldUpdate}
+            draftNotes={draftNotes}
+            onDraftNotesChange={(logId, val) =>
+              setDraftNotes((prev) => ({ ...prev, [logId]: val }))
+            }
+            onCommitNotes={commitInlineNotesUpdate}
+            draftTags={draftTags}
+            onDraftTagsChange={(logId, val) =>
+              setDraftTags((prev) => ({ ...prev, [logId]: val }))
+            }
+            onCommitTags={commitInlineTagsUpdate}
+            savingCellKey={savingCellKey}
+            onDeleteLog={handleDeleteLog}
+            onRefreshLogs={loadData}
+          />
+        ))}
 
       <CardExpandModal
         isOpen={Boolean(expandedCard)}

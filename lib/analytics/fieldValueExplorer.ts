@@ -149,35 +149,59 @@ function compareSortableValues(a: unknown, b: unknown, fieldType?: string): numb
   });
 }
 
+function addCategoryFieldsToMap(
+  map: Map<string, ExplorerFieldOption>,
+  category: any
+): void {
+  if (!Array.isArray(category?.fields)) return;
+
+  for (const f of category.fields) {
+    const canonicalKey = String(f?.key || f?.name || toSnakeKey(f?.label) || '');
+    if (!canonicalKey) continue;
+    const labelStr = String(f?.label || f?.name || canonicalKey).replace(/_/g, ' ');
+    const snakeLabel = toSnakeKey(f?.label);
+    const aliases = Array.from(
+      new Set(
+        [canonicalKey, f?.key, f?.name, snakeLabel].filter(
+          (x): x is string => typeof x === 'string' && x.length > 0
+        )
+      )
+    );
+
+    const existing = map.get(canonicalKey);
+    const nextOptions = Array.isArray(f?.options)
+      ? f.options.map(String)
+      : existing?.options;
+
+    map.set(canonicalKey, {
+      key: canonicalKey,
+      label: existing?.label || labelStr,
+      type: f?.fieldType || f?.type || existing?.type,
+      options: nextOptions,
+      aliases: Array.from(new Set([...(existing?.aliases || []), ...aliases])),
+      kind: 'attribute',
+    });
+  }
+}
+
 export function getAvailableExplorerFields(
   category: any,
-  categoryLogs: LogItem[]
+  categoryLogs: LogItem[],
+  allCategories?: any[]
 ): ExplorerFieldOption[] {
-  if (!category) return [];
-
   const map = new Map<string, ExplorerFieldOption>();
 
-  if (Array.isArray(category?.fields)) {
-    for (const f of category.fields) {
-      const canonicalKey = String(f?.key || f?.name || toSnakeKey(f?.label) || '');
-      if (!canonicalKey) continue;
-      const labelStr = String(f?.label || f?.name || canonicalKey).replace(/_/g, ' ');
-      const snakeLabel = toSnakeKey(f?.label);
-      const aliases = Array.from(
-        new Set(
-          [canonicalKey, f?.key, f?.name, snakeLabel].filter(
-            (x): x is string => typeof x === 'string' && x.length > 0
-          )
-        )
-      );
-      map.set(canonicalKey, {
-        key: canonicalKey,
-        label: labelStr,
-        type: f?.fieldType || f?.type,
-        options: Array.isArray(f?.options) ? f.options.map(String) : undefined,
-        aliases,
-        kind: 'attribute',
-      });
+  if (category) {
+    addCategoryFieldsToMap(map, category);
+  } else if (Array.isArray(allCategories) && allCategories.length > 0) {
+    const seenIds = new Set<string>();
+    for (const log of categoryLogs) {
+      if (!log.categoryId) continue;
+      const catId = String(log.categoryId);
+      if (seenIds.has(catId)) continue;
+      seenIds.add(catId);
+      const matchedCat = allCategories.find((c) => String(c?._id) === catId);
+      if (matchedCat) addCategoryFieldsToMap(map, matchedCat);
     }
   }
 

@@ -1,8 +1,16 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Pencil, Trash2, Clock, Copy, Zap, ChevronDown, ChevronUp, Check } from 'lucide-react';
 import { duplicateLog, updateLog } from '@/lib/actions/logActions';
+import {
+  coerceLogAttributeValue,
+  estimateTextareaRows,
+  FieldEditorMeta,
+  getInputTypeForKind,
+  isMultilineTextValue,
+  resolveFieldEditorMeta,
+} from '@/lib/analytics/fieldEditorMeta';
 
 export interface LogItem {
   _id: string;
@@ -25,30 +33,6 @@ type EditableField =
   | { type: 'notes' }
   | { type: 'tags' };
 
-interface CategoryFieldSchema {
-  key?: string;
-  name?: string;
-  label?: string;
-  type?: string;
-  fieldType?: string;
-  options?: string[] | string;
-  optionsString?: string;
-}
-
-type ResolvedFieldKind =
-  | 'dropdown'
-  | 'checkbox'
-  | 'date'
-  | 'datetime'
-  | 'time'
-  | 'number'
-  | 'text';
-
-interface ResolvedAttributeMeta {
-  kind: ResolvedFieldKind;
-  options: string[];
-}
-
 interface LogCardProps {
   log: LogItem;
   userId: string;
@@ -58,7 +42,7 @@ interface LogCardProps {
   onEdit: (log: LogItem) => void;
   onDelete: (id: string) => void;
   onTagClick: (tag: string) => void;
-  onSuccess?: () => void;
+  onSuccess?: () => Promise<void> | void;
   onLogAgain?: (log: LogItem) => Promise<void> | void;
 }
 
@@ -75,10 +59,6 @@ function parseTagsString(raw: string): string[] {
         .filter(Boolean)
     )
   );
-}
-
-function normalizeKey(raw: string): string {
-  return raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
 }
 
 function toDateInputValue(raw: string): string {
@@ -118,144 +98,42 @@ function toTimeInputValue(raw: string): string {
   return `${hours}:${minutes}`;
 }
 
-function formatAttributeDraftValue(rawVal: any, kind: ResolvedFieldKind): string {
+function formatAttributeDraftValue(rawVal: any, meta: FieldEditorMeta): string {
   if (rawVal === null || rawVal === undefined) return '';
-  if (kind === 'checkbox') {
+  if (meta.kind === 'checkbox') {
     if (typeof rawVal === 'boolean') return rawVal ? 'true' : 'false';
     const lowered = String(rawVal).trim().toLowerCase();
     return lowered === 'true' || lowered === '1' || lowered === 'yes' ? 'true' : 'false';
   }
   const str = String(rawVal);
-  if (kind === 'date') return toDateInputValue(str) || str;
-  if (kind === 'datetime') return toDateTimeLocalValue(str) || str;
-  if (kind === 'time') return toTimeInputValue(str) || str;
+  if (meta.kind === 'date') return toDateInputValue(str) || str;
+  if (meta.kind === 'datetime') return toDateTimeLocalValue(str) || str;
+  if (meta.kind === 'time') return toTimeInputValue(str) || str;
   return str;
 }
 
-function extractFieldOptions(field?: CategoryFieldSchema): string[] {
-  if (!field) return [];
-  const source = field.options ?? field.optionsString;
-  if (Array.isArray(source)) {
-    return Array.from(
-      new Set(source.map((opt) => String(opt).trim()).filter(Boolean))
+function findMatchingCategory(categories: any[] | undefined, log: LogItem): any {
+  if (!Array.isArray(categories)) return undefined;
+
+  const rawCatId =
+    typeof log.categoryId === 'object' && log.categoryId !== null
+      ? (log.categoryId as any)._id || (log.categoryId as any).id || String(log.categoryId)
+      : log.categoryId;
+
+  if (rawCatId) {
+    const byId = categories.find((c) => String(c?._id) === String(rawCatId));
+    if (byId) return byId;
+  }
+
+  if (log.categoryName) {
+    return categories.find(
+      (c) =>
+        String(c?.name || '').trim().toLowerCase() ===
+        String(log.categoryName).trim().toLowerCase()
     );
   }
-  if (typeof source === 'string') {
-    return Array.from(
-      new Set(
-        source
-          .split(',')
-          .map((opt) => opt.trim())
-          .filter(Boolean)
-      )
-    );
-  }
-  return [];
-}
 
-function resolveAttributeMeta(
-  categories: any[] | undefined,
-  log: LogItem,
-  attrKey: string,
-  currentValue: any
-): ResolvedAttributeMeta {
-  const normalizedAttr = normalizeKey(attrKey);
-  let matchedField: CategoryFieldSchema | undefined;
-
-  if (Array.isArray(categories)) {
-    const rawCatId =
-      typeof log.categoryId === 'object' && log.categoryId !== null
-        ? (log.categoryId as any)._id || (log.categoryId as any).id || String(log.categoryId)
-        : log.categoryId;
-
-    const category =
-      (rawCatId
-        ? categories.find((c) => String(c?._id) === String(rawCatId))
-        : undefined) ||
-      (log.categoryName
-        ? categories.find(
-            (c) =>
-              String(c?.name || '').trim().toLowerCase() ===
-              String(log.categoryName).trim().toLowerCase()
-          )
-        : undefined);
-
-    const fields: CategoryFieldSchema[] = Array.isArray(category?.fields)
-      ? category.fields
-      : [];
-
-    matchedField = fields.find((f) => {
-      const candidates = [f?.key, f?.name, f?.label]
-        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-        .map(normalizeKey);
-      return candidates.includes(normalizedAttr);
-    });
-  }
-
-  const rawType = String(matchedField?.fieldType || matchedField?.type || '')
-    .trim()
-    .toLowerCase();
-  const rawOptions = extractFieldOptions(matchedField);
-
-  if (rawType === 'dropdown' || rawType === 'select' || rawOptions.length > 0) {
-    const currentStr =
-      currentValue === null || currentValue === undefined ? '' : String(currentValue);
-    const options =
-      currentStr && !rawOptions.includes(currentStr)
-        ? [currentStr, ...rawOptions]
-        : rawOptions;
-    return { kind: 'dropdown', options };
-  }
-
-  if (
-    rawType === 'checkbox' ||
-    rawType === 'boolean' ||
-    rawType === 'bool' ||
-    typeof currentValue === 'boolean'
-  ) {
-    return { kind: 'checkbox', options: [] };
-  }
-
-  if (rawType === 'datetime' || rawType === 'datetime-local') {
-    return { kind: 'datetime', options: [] };
-  }
-
-  if (rawType === 'date') {
-    return { kind: 'date', options: [] };
-  }
-
-  if (rawType === 'time') {
-    return { kind: 'time', options: [] };
-  }
-
-  if (
-    rawType === 'number' ||
-    rawType === 'numeric' ||
-    rawType === 'float' ||
-    rawType === 'integer' ||
-    rawType === 'int' ||
-    typeof currentValue === 'number'
-  ) {
-    return { kind: 'number', options: [] };
-  }
-
-  return { kind: 'text', options: [] };
-}
-
-function coerceAttributeValue(
-  rawVal: string,
-  kind: ResolvedFieldKind,
-  existingVal: any
-): any {
-  if (kind === 'checkbox') {
-    return rawVal === 'true';
-  }
-  if (kind === 'number' || (typeof existingVal === 'number' && rawVal.trim() !== '')) {
-    if (rawVal.trim() === '') return '';
-    const num = Number(rawVal);
-    return Number.isNaN(num) ? rawVal : num;
-  }
-  return rawVal;
+  return undefined;
 }
 
 export default function LogCard({
@@ -270,22 +148,29 @@ export default function LogCard({
   onLogAgain,
 }: LogCardProps) {
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const matchedCategory = findMatchingCategory(categories, log);
+
+  const getAttrMeta = useCallback(
+    (attrKey: string, currentValue: any): FieldEditorMeta =>
+      resolveFieldEditorMeta(matchedCategory, attrKey, currentValue),
+    [matchedCategory]
+  );
+
+  const buildInitialAttributesDraft = useCallback(() => {
+    const entries = Object.entries(log.attributes || {});
+    return Object.fromEntries(
+      entries.map(([k, v]) => {
+        const meta = getAttrMeta(k, v);
+        return [k, formatAttributeDraftValue(v, meta)];
+      })
+    );
+  }, [log.attributes, getAttrMeta]);
 
   const [isDuplicating, setIsDuplicating] = useState(false);
   const [isLoggingAgain, setIsLoggingAgain] = useState(false);
   const [isFullCardEditing, setIsFullCardEditing] = useState(false);
   const [activeSingleField, setActiveSingleField] = useState<EditableField | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
-
-  const buildInitialAttributesDraft = () => {
-    const entries = Object.entries(log.attributes || {});
-    return Object.fromEntries(
-      entries.map(([k, v]) => {
-        const meta = resolveAttributeMeta(categories, log, k, v);
-        return [k, formatAttributeDraftValue(v, meta.kind)];
-      })
-    );
-  };
 
   const [draftTitle, setDraftTitle] = useState(log.title || '');
   const [draftNotes, setDraftNotes] = useState(log.notes || '');
@@ -300,7 +185,7 @@ export default function LogCard({
     setDraftNotes(log.notes || '');
     setDraftTags(formatTagsString(log.tags));
     setDraftAttributes(buildInitialAttributesDraft());
-  }, [log, categories, isFullCardEditing, activeSingleField]);
+  }, [log, matchedCategory, isFullCardEditing, activeSingleField, buildInitialAttributesDraft]);
 
   useEffect(() => {
     if (!isFullCardEditing) return;
@@ -349,7 +234,7 @@ export default function LogCard({
       if (closeSingleField) {
         setActiveSingleField(null);
       }
-      onSuccess?.();
+      await onSuccess?.();
     } catch (err) {
       console.error('Failed to update log inline:', err);
     } finally {
@@ -373,15 +258,20 @@ export default function LogCard({
 
   const commitAttribute = async (attrKey: string, overrideDraftVal?: string) => {
     const existingVal = log.attributes?.[attrKey];
-    const meta = resolveAttributeMeta(categories, log, attrKey, existingVal);
-    const currentFormatted = formatAttributeDraftValue(existingVal, meta.kind);
+    const meta = getAttrMeta(attrKey, existingVal);
+    const currentFormatted = formatAttributeDraftValue(existingVal, meta);
     const nextVal = overrideDraftVal ?? draftAttributes[attrKey] ?? '';
 
     if (nextVal !== currentFormatted) {
-      const coerced = coerceAttributeValue(nextVal, meta.kind, existingVal);
+      const { coercedValue } = coerceLogAttributeValue(
+        matchedCategory,
+        attrKey,
+        nextVal,
+        existingVal
+      );
       const updatedAttributes = {
         ...(log.attributes || {}),
-        [attrKey]: coerced,
+        [attrKey]: coercedValue,
       };
       await persistUpdate({ attributes: updatedAttributes }, true);
     } else {
@@ -421,8 +311,13 @@ export default function LogCard({
 
     for (const [key, rawVal] of Object.entries(draftAttributes)) {
       const prevVal = mergedAttributes[key];
-      const meta = resolveAttributeMeta(categories, log, key, prevVal);
-      mergedAttributes[key] = coerceAttributeValue(rawVal, meta.kind, prevVal);
+      const { coercedValue } = coerceLogAttributeValue(
+        matchedCategory,
+        key,
+        rawVal,
+        prevVal
+      );
+      mergedAttributes[key] = coercedValue;
     }
 
     await persistUpdate(
@@ -449,11 +344,7 @@ export default function LogCard({
     try {
       setIsDuplicating(true);
       await duplicateLog(log._id, userId);
-      if (onSuccess) {
-        onSuccess();
-      } else {
-        window.location.reload();
-      }
+      await onSuccess?.();
     } catch (err) {
       console.error('Failed to duplicate log:', err);
     } finally {
@@ -507,25 +398,26 @@ export default function LogCard({
   const isEditingNotes = isFullCardEditing || activeSingleField?.type === 'notes';
   const isEditingTags = isFullCardEditing || activeSingleField?.type === 'tags';
   const isEditingAttribute = (key: string) =>
-    isFullCardEditing || (activeSingleField?.type === 'attribute' && activeSingleField.key === key);
+    isFullCardEditing ||
+    (activeSingleField?.type === 'attribute' && activeSingleField.key === key);
 
-  const renderAttributeEditor = (key: string, value: any, meta: ResolvedAttributeMeta) => {
+  const renderAttributeEditor = (key: string, value: any, meta: FieldEditorMeta) => {
     const isSingleAttrEdit =
       !isFullCardEditing &&
       activeSingleField?.type === 'attribute' &&
       activeSingleField.key === key;
-    const draftVal = draftAttributes[key] ?? formatAttributeDraftValue(value, meta.kind);
+    const draftVal = draftAttributes[key] ?? formatAttributeDraftValue(value, meta);
 
     const handleCancel = () => {
       setDraftAttributes((prev) => ({
         ...prev,
-        [key]: formatAttributeDraftValue(value, meta.kind),
+        [key]: formatAttributeDraftValue(value, meta),
       }));
       setActiveSingleField(null);
     };
 
     const handleKeyDown = (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         if (isSingleAttrEdit) {
           void commitAttribute(key);
@@ -581,8 +473,8 @@ export default function LogCard({
             }
           }}
           onKeyDown={handleKeyDown}
-          style={{ fontSize: '14px', lineHeight: 1.25 }}
-          className="w-full rounded border border-blue-300 bg-white px-1.5 py-0.5 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500"
+          style={{ fontSize: '12px', lineHeight: '15px' }}
+          className="box-border w-full rounded border border-blue-300 bg-white px-1.5 py-0.5 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500"
         >
           <option value="">— Select —</option>
           {meta.options.map((opt) => (
@@ -594,16 +486,33 @@ export default function LogCard({
       );
     }
 
-    const inputType =
-      meta.kind === 'date'
-        ? 'date'
-        : meta.kind === 'datetime'
-        ? 'datetime-local'
-        : meta.kind === 'time'
-        ? 'time'
-        : meta.kind === 'number'
-        ? 'number'
-        : 'text';
+    if (isMultilineTextValue(value ?? draftVal, meta, 36)) {
+      const attrRows = estimateTextareaRows(draftVal || value, {
+        charsPerLine: 26,
+        minRows: 3,
+        maxRows: 10,
+      });
+      return (
+        <textarea
+          rows={attrRows}
+          autoFocus={isSingleAttrEdit}
+          value={draftVal}
+          onChange={(e) =>
+            setDraftAttributes((prev) => ({ ...prev, [key]: e.target.value }))
+          }
+          onBlur={() => {
+            if (isSingleAttrEdit) {
+              void commitAttribute(key);
+            }
+          }}
+          onKeyDown={handleKeyDown}
+          style={{ fontSize: '12px', lineHeight: '15px' }}
+          className="box-border w-full rounded border border-blue-300 bg-white px-1.5 py-0.5 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500 resize-y"
+        />
+      );
+    }
+
+    const inputType = getInputTypeForKind(meta.kind);
 
     return (
       <input
@@ -620,13 +529,13 @@ export default function LogCard({
           }
         }}
         onKeyDown={handleKeyDown}
-        style={{ fontSize: '14px', lineHeight: 1.25 }}
-        className="w-full rounded border border-blue-300 bg-white px-1 py-0 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500"
+        style={{ fontSize: '12px', lineHeight: '15px' }}
+        className="box-border w-full rounded border border-blue-300 bg-white px-1.5 py-0.5 font-sans font-semibold text-gray-700 focus:outline-none focus:border-blue-500"
       />
     );
   };
 
-  const renderAttributeDisplayValue = (value: any, meta: ResolvedAttributeMeta) => {
+  const renderAttributeDisplayValue = (value: any, meta: FieldEditorMeta) => {
     if (meta.kind === 'checkbox') {
       const isChecked =
         typeof value === 'boolean'
@@ -806,7 +715,7 @@ export default function LogCard({
                 }}
                 placeholder="Log title..."
                 style={{ fontSize: '18px', lineHeight: 1.2 }}
-                className="w-full rounded-md border border-blue-300 bg-blue-50/40 px-1.5 py-0 font-sans font-medium text-gray-900 focus:outline-none focus:border-blue-500 focus:bg-white"
+                className="box-border w-full rounded-md border border-blue-300 bg-blue-50/40 px-1.5 py-0 font-sans font-medium text-gray-900 focus:outline-none focus:border-blue-500 focus:bg-white"
               />
             ) : (
               <h3
@@ -855,7 +764,7 @@ export default function LogCard({
             >
               {attributeEntries.map(([key, value]) => {
                 const editingThisAttr = isEditingAttribute(key);
-                const meta = resolveAttributeMeta(categories, log, key, value);
+                const meta = getAttrMeta(key, value);
                 return (
                   <div key={key} className="min-w-0">
                     <span className="text-blue-400 block uppercase text-[10px] truncate">
@@ -869,7 +778,7 @@ export default function LogCard({
                           e.stopPropagation();
                           setDraftAttributes((prev) => ({
                             ...prev,
-                            [key]: formatAttributeDraftValue(value, meta.kind),
+                            [key]: formatAttributeDraftValue(value, meta),
                           }));
                           setActiveSingleField({ type: 'attribute', key });
                         }}
@@ -890,7 +799,11 @@ export default function LogCard({
             <div onClick={(e) => isEditingNotes && e.stopPropagation()}>
               {isEditingNotes ? (
                 <textarea
-                  rows={1}
+                  rows={estimateTextareaRows(draftNotes, {
+                    charsPerLine: 55,
+                    minRows: 1,
+                    maxRows: 10,
+                  })}
                   autoFocus={!isFullCardEditing && activeSingleField?.type === 'notes'}
                   value={draftNotes}
                   onChange={(e) => setDraftNotes(e.target.value)}
@@ -907,8 +820,8 @@ export default function LogCard({
                     }
                   }}
                   placeholder="Notes..."
-                  style={{ fontSize: '14px', lineHeight: 1.4 }}
-                  className="w-full rounded-md border border-blue-300 bg-blue-50/40 px-1.5 py-0.5 font-sans font-normal text-gray-600 focus:outline-none focus:border-blue-500 focus:bg-white"
+                  style={{ fontSize: '12px', lineHeight: '16px' }}
+                  className="box-border w-full rounded-md border border-blue-300 bg-blue-50/40 px-1.5 py-0.5 font-sans font-normal text-gray-600 focus:outline-none focus:border-blue-500 focus:bg-white resize-y"
                 />
               ) : (
                 <p
@@ -961,7 +874,7 @@ export default function LogCard({
                   }}
                   placeholder="Comma-separated tags..."
                   style={{ fontSize: '14px', lineHeight: 1.4 }}
-                  className="w-full rounded-md border border-blue-300 bg-blue-50/40 px-1.5 py-0.5 font-sans font-medium text-blue-700 focus:outline-none focus:border-blue-500 focus:bg-white"
+                  className="box-border w-full rounded-md border border-blue-300 bg-blue-50/40 px-1.5 py-0.5 font-sans font-medium text-blue-700 focus:outline-none focus:border-blue-500 focus:bg-white"
                 />
               ) : (
                 <div

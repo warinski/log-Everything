@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronsDown, ChevronsUp } from 'lucide-react';
 import LogCard, { LogItem } from '@/components/LogCard';
+import { createLog } from '@/lib/actions/logActions';
 import {
   ALL_VALUES_SENTINEL,
   ExplorerFieldOption,
@@ -13,6 +14,7 @@ import {
 
 interface ExplorerLogsCardsProps {
   userId?: string;
+  categories?: any[];
   sortedLogs: LogItem[];
   activeField: ExplorerFieldOption | null;
   selectedFieldKey: string;
@@ -23,12 +25,42 @@ interface ExplorerLogsCardsProps {
   onDeleteLog?: (id: string) => void;
   onTagClick?: (tag: string) => void;
   onLogAgain?: (log: LogItem) => Promise<void> | void;
-  onRefreshLogs?: () => void;
+  onRefreshLogs?: () => Promise<void> | void;
   stickyHeader?: React.ReactNode;
+}
+
+function sanitizeAttributesForLogAgain(
+  attributes?: Record<string, any>
+): Record<string, any> {
+  if (!attributes || typeof attributes !== 'object') return {};
+  const cleaned: Record<string, any> = {};
+
+  for (const [key, val] of Object.entries(attributes)) {
+    const normalizedKey = String(key)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+
+    if (
+      normalizedKey === 'date' ||
+      normalizedKey.endsWith('_date') ||
+      normalizedKey.startsWith('date_') ||
+      normalizedKey.includes('datetime') ||
+      normalizedKey.includes('timestamp')
+    ) {
+      continue;
+    }
+
+    cleaned[key] = val;
+  }
+
+  return cleaned;
 }
 
 export default function ExplorerLogsCards({
   userId = '',
+  categories = [],
   sortedLogs,
   activeField,
   selectedFieldKey,
@@ -108,6 +140,40 @@ export default function ExplorerLogsCards({
       return next;
     });
   }, [sortedLogs]);
+
+  const handleCardLogAgain = useCallback(
+    async (targetLog: LogItem) => {
+      if (onLogAgain) {
+        await onLogAgain(targetLog);
+        await onRefreshLogs?.();
+        return;
+      }
+
+      const targetUserId = userId || targetLog.userId;
+      const rawCategoryId =
+        typeof targetLog.categoryId === 'object' && targetLog.categoryId !== null
+          ? (targetLog.categoryId as any)._id ||
+            (targetLog.categoryId as any).id ||
+            String(targetLog.categoryId)
+          : targetLog.categoryId;
+
+      await createLog({
+        userId: targetUserId,
+        categoryId: rawCategoryId || undefined,
+        categoryName: targetLog.categoryName,
+        categoryIcon: targetLog.categoryIcon,
+        categoryColor: targetLog.categoryColor,
+        title: targetLog.title,
+        notes: targetLog.notes || '',
+        tags: Array.isArray(targetLog.tags) ? targetLog.tags : [],
+        attributes: sanitizeAttributesForLogAgain(targetLog.attributes),
+        timestamp: new Date(),
+      });
+
+      await onRefreshLogs?.();
+    },
+    [onLogAgain, onRefreshLogs, userId]
+  );
 
   const sortOptions: Array<{ key: string; label: string }> = [
     { key: '__title__', label: 'Title' },
@@ -219,12 +285,13 @@ export default function ExplorerLogsCards({
                 <LogCard
                   log={log}
                   userId={resolvedUserId}
+                  categories={categories}
                   isCollapsed={!Boolean(expandedLogIds[log._id])}
                   onToggleCollapse={() => handleToggleCard(log._id)}
                   onEdit={() => {}}
-                  onDelete={(id) => onDeleteLog?.(id)}
+                  onDelete={onDeleteLog ? (id) => onDeleteLog(id) : () => {}}
                   onTagClick={(tag) => onTagClick?.(tag)}
-                  onLogAgain={onLogAgain}
+                  onLogAgain={handleCardLogAgain}
                   onSuccess={onRefreshLogs}
                 />
               </div>
