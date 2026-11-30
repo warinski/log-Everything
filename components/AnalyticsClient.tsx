@@ -359,6 +359,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
       label: col.label,
       kind: 'attribute' as const,
       type: col.type,
+      aliases: [],
     }));
   }, [singleCategoryObj, filteredLogs, categories, dynamicColumns]);
 
