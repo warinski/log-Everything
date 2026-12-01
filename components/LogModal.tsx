@@ -1,10 +1,16 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
-import { X, Trash2, AlertCircle, Calculator } from 'lucide-react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import { X, Trash2, AlertCircle, Calculator, Sparkles, BookmarkPlus } from 'lucide-react';
 import { LogItem } from '@/components/LogCard';
 import InlineFieldCalculator from '@/components/InlineFieldCalculator';
 import { getUserCategories } from '@/lib/actions/categoryActions';
+import {
+  createPreset,
+  deletePreset,
+  getUserPresets,
+  LogPresetItem,
+} from '@/lib/actions/presetActions';
 
 export interface CategoryTemplate {
   _id: string;
@@ -26,6 +32,8 @@ interface LogModalProps {
   isOpen: boolean;
   onClose: () => void;
   categories: CategoryTemplate[];
+  presets?: LogPresetItem[];
+  onPresetsChange?: (nextPresets: LogPresetItem[]) => void;
   userId: string;
   initialData?: LogItem | null;
   onSaveLog: (logData: any, isEditing: boolean, logId?: string) => Promise<void>;
@@ -34,10 +42,59 @@ interface LogModalProps {
   onCategoriesRefresh?: () => Promise<void> | void;
 }
 
+const getLocalDateString = (date = new Date()) => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const refreshPresetDateAttributes = (
+  presetAttributes: Record<string, any> | undefined,
+  categoryId: string,
+  allCategories: CategoryTemplate[]
+): Record<string, any> => {
+  const attrs =
+    presetAttributes && typeof presetAttributes === 'object'
+      ? { ...presetAttributes }
+      : {};
+  const matchingCategory = allCategories.find((c) => c._id === categoryId);
+  const categoryFields: any[] = matchingCategory?.fields || [];
+
+  const dateFieldKeys = new Set<string>();
+  categoryFields.forEach((field) => {
+    const fieldType = field.fieldType || field.type;
+    if (fieldType === 'date') {
+      if (field.key) dateFieldKeys.add(field.key);
+      if (field.name) dateFieldKeys.add(field.name);
+      if (field.label) {
+        dateFieldKeys.add(field.label.trim().toLowerCase().replace(/\s+/g, '_'));
+      }
+    }
+  });
+
+  const todayStr = getLocalDateString();
+
+  Object.keys(attrs).forEach((key) => {
+    const val = attrs[key];
+    const isDateField =
+      dateFieldKeys.has(key) ||
+      (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim()));
+
+    if (isDateField) {
+      attrs[key] = todayStr;
+    }
+  });
+
+  return attrs;
+};
+
 export default function LogModal({
   isOpen,
   onClose,
   categories,
+  presets,
+  onPresetsChange,
   userId,
   initialData,
   onSaveLog,
@@ -53,6 +110,14 @@ export default function LogModal({
   const [openCalcFieldKey, setOpenCalcFieldKey] = useState<string | null>(null);
   const [modalCategories, setModalCategories] = useState<CategoryTemplate[]>(categories || []);
 
+  // Presets state (supports external presets prop or self-fetched fallback)
+  const [localPresets, setLocalPresets] = useState<LogPresetItem[]>(presets || []);
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
+  const [isSavingPresetForm, setIsSavingPresetForm] = useState(false);
+  const [presetName, setPresetName] = useState('');
+  const [isSavingPreset, setIsSavingPreset] = useState(false);
+  const [presetFeedback, setPresetFeedback] = useState<string | null>(null);
+
   // Category creation toggle, emoji, color, & fields state
   const [isCreatingCategory, setIsCreatingCategory] = useState(false);
   const [newCatName, setNewCatName] = useState('');
@@ -67,6 +132,24 @@ export default function LogModal({
   const [formError, setFormError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
 
+  const activePresets = presets ?? localPresets;
+
+  const updatePresets = useCallback(
+    (next: LogPresetItem[] | ((prev: LogPresetItem[]) => LogPresetItem[])) => {
+      if (typeof next === 'function') {
+        setLocalPresets((prev) => {
+          const resolved = next(prev);
+          onPresetsChange?.(resolved);
+          return resolved;
+        });
+      } else {
+        setLocalPresets(next);
+        onPresetsChange?.(next);
+      }
+    },
+    [onPresetsChange]
+  );
+
   const syncCategoriesFromServer = useCallback(async () => {
     if (!userId) return;
     try {
@@ -79,14 +162,36 @@ export default function LogModal({
     }
   }, [userId]);
 
+  const syncPresetsFromServer = useCallback(async () => {
+    if (!userId) return;
+    try {
+      const latest = await getUserPresets(userId);
+      if (Array.isArray(latest)) {
+        setLocalPresets(latest);
+        onPresetsChange?.(latest);
+      }
+    } catch (err) {
+      console.error('Failed to sync presets in LogModal:', err);
+    }
+  }, [userId, onPresetsChange]);
+
   useEffect(() => {
     setModalCategories(categories || []);
   }, [categories]);
 
   useEffect(() => {
+    if (presets) {
+      setLocalPresets(presets);
+    }
+  }, [presets]);
+
+  useEffect(() => {
     if (!isOpen) return;
 
     syncCategoriesFromServer();
+    if (!presets) {
+      syncPresetsFromServer();
+    }
 
     const handleCategoryCreated = () => {
       syncCategoriesFromServer();
@@ -101,12 +206,18 @@ export default function LogModal({
     return () => {
       window.removeEventListener('categoryCreated', handleCategoryCreated);
     };
-  }, [isOpen, syncCategoriesFromServer, onCategoriesRefresh]);
+  }, [isOpen, presets, syncCategoriesFromServer, syncPresetsFromServer, onCategoriesRefresh]);
 
   useEffect(() => {
     if (initialData) {
+      const rawCatId =
+        typeof initialData.categoryId === 'object' && initialData.categoryId !== null
+          ? (initialData.categoryId as any)._id ||
+            (initialData.categoryId as any).id ||
+            String(initialData.categoryId)
+          : initialData.categoryId || '';
       setTitle(initialData.title || '');
-      setSelectedCategory(initialData.categoryId || '');
+      setSelectedCategory(rawCatId);
       setNotes(initialData.notes || '');
       setTagsInput(initialData.tags ? initialData.tags.join(', ') : '');
       setDynamicAttributes(initialData.attributes || {});
@@ -117,11 +228,22 @@ export default function LogModal({
       setTagsInput('');
       setDynamicAttributes({});
     }
+    setSelectedPresetId(null);
+    setIsSavingPresetForm(false);
+    setPresetName('');
+    setPresetFeedback(null);
     setOpenCalcFieldKey(null);
     setIsCreatingCategory(false);
     setShowEmojiPicker(false);
     setFormError(null);
   }, [initialData, isOpen]);
+
+  const matchingPresets = useMemo(() => {
+    if (!selectedCategory) return activePresets;
+    return activePresets.filter(
+      (p) => String(p.categoryId || '') === String(selectedCategory)
+    );
+  }, [activePresets, selectedCategory]);
 
   if (!isOpen) return null;
 
@@ -130,8 +252,78 @@ export default function LogModal({
   );
   const activeCategoryTemplate = sortedCategories.find((c) => c._id === selectedCategory);
 
+  const handleApplyPreset = (preset: LogPresetItem) => {
+    const nextCategoryId = preset.categoryId ? String(preset.categoryId) : '';
+    setSelectedCategory(nextCategoryId);
+    setTitle(preset.title || '');
+    setNotes(preset.notes || '');
+    setTagsInput(Array.isArray(preset.tags) ? preset.tags.join(', ') : '');
+    setDynamicAttributes(
+      refreshPresetDateAttributes(preset.attributes, nextCategoryId, modalCategories)
+    );
+    setSelectedPresetId(preset._id);
+    setOpenCalcFieldKey(null);
+    setPresetFeedback(null);
+    if (formError) setFormError(null);
+  };
+
+  const handleDeletePresetChip = async (e: React.MouseEvent, presetId: string) => {
+    e.stopPropagation();
+    try {
+      await deletePreset(presetId, userId);
+      updatePresets((prev) => prev.filter((p) => p._id !== presetId));
+      if (selectedPresetId === presetId) {
+        setSelectedPresetId(null);
+      }
+    } catch (err) {
+      console.error('Failed to delete preset:', err);
+    }
+  };
+
+  const handleSaveCurrentAsPreset = async () => {
+    const cleanName = presetName.trim() || title.trim();
+    const cleanTitle = title.trim() || cleanName;
+    if (!cleanName || !cleanTitle || isSavingPreset) return;
+
+    try {
+      setIsSavingPreset(true);
+      setPresetFeedback(null);
+      const parsedTags = tagsInput
+        ? tagsInput
+            .split(',')
+            .map((t) => t.trim().replace(/^#/, ''))
+            .filter(Boolean)
+        : [];
+
+      const created = await createPreset({
+        userId,
+        name: cleanName,
+        categoryId: selectedCategory || undefined,
+        categoryName: activeCategoryTemplate?.name || 'General',
+        title: cleanTitle,
+        notes: notes.trim(),
+        tags: parsedTags,
+        attributes: dynamicAttributes,
+      });
+
+      updatePresets((prev) => [created, ...prev]);
+      setSelectedPresetId(created._id);
+      setPresetName('');
+      setIsSavingPresetForm(false);
+      setPresetFeedback(`Saved preset "${created.name}"`);
+    } catch (err) {
+      console.error('Failed to save preset:', err);
+      setPresetFeedback('Could not save preset');
+    } finally {
+      setIsSavingPreset(false);
+    }
+  };
+
   const handleAddFieldToNewCategory = () => {
-    setNewFields([...newFields, { label: '', type: 'text', required: true, optionsString: '' }]);
+    setNewFields([
+      ...newFields,
+      { label: '', type: 'text', required: true, optionsString: '' },
+    ]);
   };
 
   const handleRemoveFieldFromNewCategory = (index: number) => {
@@ -154,7 +346,10 @@ export default function LogModal({
         required: f.required,
         options:
           f.type === 'select' && f.optionsString
-            ? f.optionsString.split(',').map((o) => o.trim()).filter(Boolean)
+            ? f.optionsString
+                .split(',')
+                .map((o) => o.trim())
+                .filter(Boolean)
             : undefined,
       }));
 
@@ -211,6 +406,12 @@ export default function LogModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreatingCategory) {
+      setFormError(
+        'Please save or cancel your new category template before creating the log.'
+      );
+      return;
+    }
     setFormError(null);
 
     // 🔍 Input Validation: Check Title
@@ -238,7 +439,10 @@ export default function LogModal({
 
     try {
       const tags = tagsInput
-        ? tagsInput.split(',').map((t) => t.trim().replace(/^#/, '')).filter(Boolean)
+        ? tagsInput
+            .split(',')
+            .map((t) => t.trim().replace(/^#/, ''))
+            .filter(Boolean)
         : [];
 
       const logData = {
@@ -274,7 +478,11 @@ export default function LogModal({
           <h2 className="text-sm sm:text-base font-bold text-blue-950 uppercase tracking-wider">
             {initialData ? 'Edit Log Entry' : 'New Log Entry'}
           </h2>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer">
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -291,51 +499,167 @@ export default function LogModal({
 
           {/* Category Selection / Creation Section */}
           {!isCreatingCategory ? (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider">
-                  Category Template
-                </label>
-              </div>
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-bold text-gray-700 uppercase tracking-wider">
+                    Category Template
+                  </label>
+                </div>
 
-              <select
-                value={selectedCategory}
-                onChange={(e) => {
-                  setSelectedCategory(e.target.value);
-                  setDynamicAttributes({});
-                  setOpenCalcFieldKey(null);
-                  if (formError) setFormError(null);
-                }}
-                style={{ fontSize: '16px' }}
-                className="w-full px-3.5 py-2.5 bg-white border border-blue-100 rounded-xl text-gray-900 focus:outline-none focus:border-blue-500 text-xs sm:text-sm cursor-pointer"
-              >
-                <option value="">General (Default)</option>
-                {sortedCategories.map((cat) => (
-                  <option key={cat._id} value={cat._id}>
-                    {cat.icon ? `${cat.icon} ${cat.name}` : cat.name}
-                  </option>
-                ))}
-              </select>
-
-              <div className="flex justify-end pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsCreatingCategory(true);
+                <select
+                  value={selectedCategory}
+                  onChange={(e) => {
+                    const nextCat = e.target.value;
+                    setSelectedCategory(nextCat);
+                    setDynamicAttributes({});
                     setOpenCalcFieldKey(null);
-                    setFormError(null);
+                    if (
+                      selectedPresetId &&
+                      String(
+                        activePresets.find((p) => p._id === selectedPresetId)?.categoryId ||
+                          ''
+                      ) !== nextCat
+                    ) {
+                      setSelectedPresetId(null);
+                    }
+                    if (formError) setFormError(null);
                   }}
-                  className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
+                  style={{ fontSize: '16px' }}
+                  className="w-full px-3.5 py-2.5 bg-white border border-blue-100 rounded-xl text-gray-900 focus:outline-none focus:border-blue-500 text-xs sm:text-sm cursor-pointer"
                 >
-                  + Create New Category
-                </button>
+                  <option value="">General (Default)</option>
+                  {sortedCategories.map((cat) => (
+                    <option key={cat._id} value={cat._id}>
+                      {cat.icon ? `${cat.icon} ${cat.name}` : cat.name}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsCreatingCategory(true);
+                      setOpenCalcFieldKey(null);
+                      setFormError(null);
+                    }}
+                    className="text-xs font-semibold text-blue-600 hover:underline cursor-pointer"
+                  >
+                    + Create New Category
+                  </button>
+                </div>
               </div>
+
+              {/* Quick Presets Box placed directly under "+ Create New Category" */}
+              {!initialData && (
+                <div className="p-3 bg-blue-50/50 border border-blue-100 rounded-2xl space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-950 uppercase tracking-wider">
+                      <Sparkles className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span>
+                        Quick Presets
+                        {activeCategoryTemplate ? ` · ${activeCategoryTemplate.name}` : ''}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsSavingPresetForm((prev) => !prev);
+                        setPresetName(title.trim());
+                        setPresetFeedback(null);
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                    >
+                      <BookmarkPlus className="w-3.5 h-3.5 shrink-0" />
+                      <span>Save current inputs as preset</span>
+                    </button>
+                  </div>
+
+                  {matchingPresets.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {matchingPresets.map((preset) => {
+                        const isSelected = selectedPresetId === preset._id;
+                        return (
+                          <div
+                            key={preset._id}
+                            className={`inline-flex items-center rounded-xl border text-xs font-medium transition-colors ${
+                              isSelected
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white text-gray-700 border-blue-100 hover:border-blue-300 hover:bg-blue-50/60'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleApplyPreset(preset)}
+                              title={`Fill form with "${preset.title}"`}
+                              className="px-2.5 py-1 text-left cursor-pointer"
+                            >
+                              {preset.name}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => void handleDeletePresetChip(e, preset._id)}
+                              title={`Delete preset "${preset.name}"`}
+                              aria-label={`Delete preset ${preset.name}`}
+                              className={`pr-1.5 pl-0.5 py-1 opacity-60 hover:opacity-100 cursor-pointer ${
+                                isSelected ? 'text-white' : 'text-gray-400 hover:text-red-600'
+                              }`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-gray-500">
+                      {selectedCategory
+                        ? 'No presets for this category yet.'
+                        : 'No presets saved yet. Fill in fields below and save as a preset.'}
+                    </p>
+                  )}
+
+                  {isSavingPresetForm && (
+                    <div className="flex items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        placeholder="Preset name (e.g. Morning Run)"
+                        value={presetName}
+                        onChange={(e) => setPresetName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleSaveCurrentAsPreset();
+                          }
+                        }}
+                        style={{ fontSize: '16px' }}
+                        className="flex-1 min-w-0 px-3 py-1.5 bg-white border border-blue-100 rounded-xl text-xs sm:text-sm text-gray-900 focus:outline-none focus:border-blue-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={isSavingPreset || (!presetName.trim() && !title.trim())}
+                        onClick={() => void handleSaveCurrentAsPreset()}
+                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        {isSavingPreset ? 'Saving...' : 'Save'}
+                      </button>
+                    </div>
+                  )}
+
+                  {presetFeedback && (
+                    <p className="text-[11px] font-medium text-emerald-700">{presetFeedback}</p>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             /* Inline Category Creator */
             <div className="p-4 bg-blue-50/40 border border-blue-100 rounded-2xl space-y-4">
               <div className="flex items-center justify-between border-b border-blue-100 pb-2">
-                <span className="text-xs font-bold text-blue-900 uppercase tracking-wider">New Category Template</span>
+                <span className="text-xs font-bold text-blue-900 uppercase tracking-wider">
+                  New Category Template
+                </span>
               </div>
 
               <div className="flex items-center gap-2 relative">
@@ -415,7 +739,10 @@ export default function LogModal({
                 </div>
 
                 {newFields.map((field, idx) => (
-                  <div key={idx} className="p-3 bg-white border border-blue-100 rounded-xl space-y-2.5">
+                  <div
+                    key={idx}
+                    className="p-3 bg-white border border-blue-100 rounded-xl space-y-2.5"
+                  >
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
@@ -558,7 +885,8 @@ export default function LogModal({
                 return (
                   <div key={fieldKey} className="space-y-1">
                     <label className="block text-xs font-semibold text-gray-700">
-                      {fieldLabel} {field.required && <span className="text-red-500">*</span>}
+                      {fieldLabel}{' '}
+                      {field.required && <span className="text-red-500">*</span>}
                     </label>
 
                     {fieldType === 'checkbox' || fieldType === 'boolean' ? (
@@ -567,7 +895,10 @@ export default function LogModal({
                           type="checkbox"
                           checked={Boolean(dynamicAttributes[fieldKey])}
                           onChange={(e) => {
-                            setDynamicAttributes({ ...dynamicAttributes, [fieldKey]: e.target.checked });
+                            setDynamicAttributes({
+                              ...dynamicAttributes,
+                              [fieldKey]: e.target.checked,
+                            });
                             if (formError) setFormError(null);
                           }}
                           className="rounded border-gray-300 text-blue-600 focus:ring-blue-500 w-4 h-4 cursor-pointer"
@@ -578,7 +909,10 @@ export default function LogModal({
                       <select
                         value={dynamicAttributes[fieldKey] || ''}
                         onChange={(e) => {
-                          setDynamicAttributes({ ...dynamicAttributes, [fieldKey]: e.target.value });
+                          setDynamicAttributes({
+                            ...dynamicAttributes,
+                            [fieldKey]: e.target.value,
+                          });
                           if (formError) setFormError(null);
                         }}
                         style={{ fontSize: '16px' }}
@@ -617,7 +951,9 @@ export default function LogModal({
                           <button
                             type="button"
                             onClick={() =>
-                              setOpenCalcFieldKey((prev) => (prev === fieldKey ? null : fieldKey))
+                              setOpenCalcFieldKey((prev) =>
+                                prev === fieldKey ? null : fieldKey
+                              )
                             }
                             title={`Toggle calculator for ${fieldLabel}`}
                             aria-label={`Toggle calculator for ${fieldLabel}`}
@@ -664,9 +1000,16 @@ export default function LogModal({
                             : 'text'
                         }
                         required={field.required}
-                        value={dynamicAttributes[fieldKey] !== undefined ? dynamicAttributes[fieldKey] : ''}
+                        value={
+                          dynamicAttributes[fieldKey] !== undefined
+                            ? dynamicAttributes[fieldKey]
+                            : ''
+                        }
                         onChange={(e) => {
-                          setDynamicAttributes({ ...dynamicAttributes, [fieldKey]: e.target.value });
+                          setDynamicAttributes({
+                            ...dynamicAttributes,
+                            [fieldKey]: e.target.value,
+                          });
                           if (formError) setFormError(null);
                         }}
                         style={{ fontSize: '16px' }}
@@ -723,8 +1066,8 @@ export default function LogModal({
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={isLoading}
-            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-xs cursor-pointer disabled:opacity-50"
+            disabled={isLoading || isCreatingCategory}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isLoading ? 'Saving...' : initialData ? 'Save Changes' : 'Create Log'}
           </button>
