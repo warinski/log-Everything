@@ -87,7 +87,7 @@ function readPersistedLogModalDraft(
     const sanitizedFields: NewCategoryFieldDraft[] = Array.isArray(parsed.newFields)
       ? parsed.newFields
           .filter((f: unknown): f is Record<string, any> => Boolean(f && typeof f === 'object'))
-          .map((f) => ({
+          .map((f: Record<string, any>): NewCategoryFieldDraft => ({
             label: typeof f.label === 'string' ? f.label : '',
             type: typeof f.type === 'string' && f.type ? f.type : 'text',
             required: typeof f.required === 'boolean' ? f.required : true,
@@ -520,7 +520,7 @@ export default function LogModal({
 
     try {
       setIsLoading(true);
-      const formattedFields = newFields.map((f) => ({
+      const formattedFields = newFields.map((f: NewCategoryFieldDraft) => ({
         name: f.label.trim().toLowerCase().replace(/\s+/g, '_'),
         label: f.label.trim(),
         fieldType: f.type,
@@ -529,7 +529,7 @@ export default function LogModal({
           f.type === 'select' && f.optionsString
             ? f.optionsString
                 .split(',')
-                .map((o) => o.trim())
+                .map((o: string) => o.trim())
                 .filter(Boolean)
             : undefined,
       }));

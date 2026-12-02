@@ -49,6 +49,11 @@ interface ExpandedCardContentProps {
   onBreakdownFieldChange: (val: string) => void;
   breakdownMetricKey: string;
   onBreakdownMetricChange: (val: string) => void;
+  sortConfigs?: any[];
+  onCardSortDirectionChange?: (
+    direction: 'asc' | 'desc' | 'none',
+    fallbackFieldKey?: string
+  ) => void;
 }
 
 function polarToCartesian(cx: number, cy: number, r: number, angleInDegrees: number) {
@@ -111,8 +116,13 @@ export default function ExpandedCardContent({
   onBreakdownFieldChange,
   breakdownMetricKey,
   onBreakdownMetricChange,
+  sortConfigs = [],
+  onCardSortDirectionChange,
 }: ExpandedCardContentProps) {
   if (!expandedCard) return null;
+
+  void sortConfigs;
+  void onCardSortDirectionChange;
 
   const modalHoveredSlice =
     modalHoveredSliceIndex !== null ? pieSlices[modalHoveredSliceIndex] ?? null : null;

@@ -53,6 +53,11 @@ interface SummaryCardsSectionProps {
   hiddenCardKeys?: AnalyticsCardKey[];
   onHiddenCardKeysChange?: (hiddenKeys: AnalyticsCardKey[]) => void;
   onExpandCard?: (target: ExpandedCardTarget) => void;
+  sortConfigs?: any[];
+  onCardSortDirectionChange?: (
+    direction: 'asc' | 'desc' | 'none',
+    fallbackFieldKey?: string
+  ) => void;
 }
 
 const CARD_ROW_CAP_CLASS = 'h-full max-h-[380px]';
@@ -151,6 +156,8 @@ export default function SummaryCardsSection({
   hiddenCardKeys: hiddenCardKeysProp,
   onHiddenCardKeysChange,
   onExpandCard,
+  sortConfigs = [],
+  onCardSortDirectionChange,
 }: SummaryCardsSectionProps) {
   const [hoveredSliceIndex, setHoveredSliceIndex] = useState<number | null>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -231,7 +238,7 @@ export default function SummaryCardsSection({
     showFieldBreakdownCard;
 
   return (
-    <div className="space-y-2 shrink-0">
+    <div className="space-y-2 shrink-0" data-active-sort-count={sortConfigs.length}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-xs font-bold text-gray-600 uppercase tracking-wider">
           <Calculator className="w-4 h-4 text-blue-600" />
@@ -317,6 +324,7 @@ export default function SummaryCardsSection({
           {/* Matching Logs Card */}
           {isMatchingLogsVisible && (
             <div
+              onClick={() => onCardSortDirectionChange?.('asc', 'timestamp')}
               className={`bg-white border border-blue-100 rounded-2xl p-4 shadow-2xs flex flex-col min-w-0 overflow-hidden ${CARD_ROW_CAP_CLASS}`}
             >
               <div className="shrink-0">
@@ -378,6 +386,7 @@ export default function SummaryCardsSection({
             fieldStats.map((stat) => (
               <div
                 key={stat.key}
+                onClick={() => onCardSortDirectionChange?.('asc', stat.key)}
                 className={`bg-white border border-blue-100 rounded-2xl p-4 shadow-2xs flex flex-col min-w-0 overflow-hidden ${CARD_ROW_CAP_CLASS}`}
               >
                 <div className="shrink-0 space-y-2">
