@@ -2,7 +2,7 @@ import { auth } from '@/auth';
 import { redirect } from 'next/navigation';
 import AnalyticsClient from '@/components/AnalyticsClient';
 
-export const instant = false; // 👈 Allows blocking route on navigation for uncached auth session
+// export const instant = false; // 👈 Allows blocking route on navigation for uncached auth session
 
 export default async function AnalyticsPage() {
   const session = await auth();

@@ -6,8 +6,14 @@ import { User, type UserPlan, type UserRole } from '@/lib/models/User';
 import { Log } from '@/lib/models/Log';
 import { Category } from '@/lib/models/Category';
 import { canAccessUserManagement } from '@/lib/permissions';
+import { requireUserId } from '@/lib/auth-helpers';
 import bcrypt from 'bcryptjs';
 import { revalidatePath } from 'next/cache';
+import { Types } from 'mongoose';
+
+function isValidObjectId(id?: string): id is string {
+  return typeof id === 'string' && Types.ObjectId.isValid(id);
+}
 
 async function requireSuperUser() {
   const session = await auth();
@@ -90,6 +96,10 @@ export async function updateUserAccess(
 ) {
   const { userId: currentAdminId } = await requireSuperUser();
 
+  if (!isValidObjectId(targetUserId)) {
+    throw new Error('Invalid target user ID.');
+  }
+
   // Prevent a super_user from accidentally removing their own super_user role or suspending themselves
   if (targetUserId === currentAdminId) {
     if (updates.role && updates.role !== 'super_user') {
@@ -128,19 +138,31 @@ export async function updateUserAccess(
 }
 
 export async function updateUserProfile(
-  userId: string,
-  data: { name?: string; currentPassword?: string; newPassword?: string }
+  _clientUserIdOrData?: string | { name?: string; currentPassword?: string; newPassword?: string },
+  maybeData?: { name?: string; currentPassword?: string; newPassword?: string }
 ) {
   try {
+    const sessionUserId = await requireUserId();
     await dbConnect();
 
-    const user = await User.findOne({ $or: [{ _id: userId }, { email: userId }] });
+    if (!isValidObjectId(sessionUserId)) {
+      throw new Error('Invalid session user ID.');
+    }
+
+    const data =
+      (typeof _clientUserIdOrData === 'string' ? maybeData : _clientUserIdOrData) || {};
+
+    const user = await User.findById(sessionUserId);
     if (!user) {
       throw new Error('User not found.');
     }
 
-    if (data.name) {
-      user.name = data.name.trim();
+    if (data.name !== undefined) {
+      const trimmedName = data.name.trim();
+      if (!trimmedName) {
+        throw new Error('Name cannot be empty.');
+      }
+      user.name = trimmedName;
     }
 
     if (data.newPassword) {

@@ -3,7 +3,19 @@
 import dbConnect from '@/lib/mongodb';
 import { LogPreset } from '@/lib/models/LogPreset';
 import { Category } from '@/lib/models/Category';
+import { requireUserId } from '@/lib/auth-helpers';
+import {
+  sanitizeLogAttributes,
+  sanitizeString,
+  sanitizeTags,
+} from '@/lib/validation';
+import {
+  enforceRateLimit,
+  getClientIp,
+  RATE_LIMITS,
+} from '@/lib/rate-limit';
 import { revalidatePath, unstable_noStore as noStore } from 'next/cache';
+import { Types } from 'mongoose';
 
 export interface LogPresetItem {
   _id: string;
@@ -20,7 +32,7 @@ export interface LogPresetItem {
 }
 
 export interface CreatePresetInput {
-  userId: string;
+  userId?: string; // Ignored on server; always derived from session
   name: string;
   categoryId?: string;
   categoryName?: string;
@@ -30,13 +42,15 @@ export interface CreatePresetInput {
   tags?: string[];
 }
 
-export async function getUserPresets(userId: string) {
+function isValidObjectId(id?: string): id is string {
+  return typeof id === 'string' && Types.ObjectId.isValid(id);
+}
+
+export async function getUserPresets(_clientUserId?: string) {
   noStore();
   try {
+    const userId = await requireUserId();
     await dbConnect();
-    if (!userId) {
-      throw new Error('Unauthorized: Missing user ID.');
-    }
 
     const presets = await LogPreset.find({ userId })
       .sort({ updatedAt: -1 })
@@ -51,41 +65,75 @@ export async function getUserPresets(userId: string) {
 
 export async function createPreset(data: CreatePresetInput) {
   try {
-    await dbConnect();
-    if (!data.userId) {
-      throw new Error('Unauthorized: Missing user ID.');
-    }
-    if (!data.name || !data.name.trim()) {
-      throw new Error('Preset name is required.');
-    }
-    if (!data.title || !data.title.trim()) {
-      throw new Error('Log title is required for a preset.');
-    }
-
-    let categoryName = data.categoryName || '';
-    if (data.categoryId) {
-      const cat = await Category.findById(data.categoryId).lean();
-      if (cat) {
-        categoryName = (cat as any).name || categoryName;
-      }
-    }
-
-    const cleanTags = Array.from(
-      new Set(
-        (data.tags || [])
-          .map((t) => String(t).trim().toLowerCase().replace(/^#+/, ''))
-          .filter(Boolean)
-      )
+    const userId = await requireUserId();
+    const ip = await getClientIp();
+    await enforceRateLimit(
+      'create-preset',
+      `${userId}:${ip}`,
+      RATE_LIMITS.createPreset
     );
+    await dbConnect();
+
+    if (!data || typeof data !== 'object') {
+      throw new Error('Invalid preset payload.');
+    }
+
+    const cleanName = sanitizeString(data.name, {
+      maxLength: 100,
+      fieldLabel: 'Preset name',
+    });
+
+    const cleanTitle = sanitizeString(data.title, {
+      maxLength: 200,
+      fieldLabel: 'Log title',
+    });
+
+    const cleanNotes =
+      data.notes !== undefined
+        ? sanitizeString(data.notes, {
+            maxLength: 5000,
+            allowEmpty: true,
+            fieldLabel: 'Notes',
+          })
+        : '';
+
+    const cleanTags = sanitizeTags(data.tags);
+
+    let categoryId: string | undefined;
+    let categoryName =
+      data.categoryName !== undefined && data.categoryName !== ''
+        ? sanitizeString(data.categoryName, {
+            maxLength: 80,
+            fieldLabel: 'Category name',
+          })
+        : '';
+    let categoryFields: any[] = [];
+
+    if (data.categoryId) {
+      if (!isValidObjectId(data.categoryId)) {
+        throw new Error('Invalid category ID.');
+      }
+      const cat = (await Category.findOne({ _id: data.categoryId, userId }).lean()) as any;
+      if (!cat) {
+        throw new Error('Category not found or unauthorized.');
+      }
+      categoryId = String(cat._id);
+      categoryName = cat.name || categoryName;
+      categoryFields = Array.isArray(cat.fields) ? cat.fields : [];
+    }
+
+    const cleanAttributes = sanitizeLogAttributes(data.attributes ?? {}, categoryFields, {
+      enforceRequired: false,
+    });
 
     const created = await LogPreset.create({
-      userId: data.userId,
-      name: data.name.trim(),
-      categoryId: data.categoryId || undefined,
+      userId,
+      name: cleanName,
+      categoryId,
       categoryName: categoryName || undefined,
-      title: data.title.trim(),
-      attributes: data.attributes || {},
-      notes: data.notes || '',
+      title: cleanTitle,
+      attributes: cleanAttributes,
+      notes: cleanNotes,
       tags: cleanTags,
     });
 
@@ -97,11 +145,13 @@ export async function createPreset(data: CreatePresetInput) {
   }
 }
 
-export async function deletePreset(presetId: string, userId: string) {
+export async function deletePreset(presetId: string, _clientUserId?: string) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
-    if (!presetId || !userId) {
-      throw new Error('Missing preset ID or user ID.');
+
+    if (!isValidObjectId(presetId)) {
+      throw new Error('Invalid preset ID.');
     }
 
     const deleted = await LogPreset.findOneAndDelete({ _id: presetId, userId });

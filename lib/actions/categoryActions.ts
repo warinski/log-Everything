@@ -3,10 +3,18 @@
 import dbConnect from '@/lib/mongodb';
 import { Category, IFieldDefinition } from '@/lib/models/Category';
 import { Log } from '@/lib/models/Log';
+import { requireUserId } from '@/lib/auth-helpers';
+import { validateCategoryPayload } from '@/lib/validation';
+import {
+  enforceRateLimit,
+  getClientIp,
+  RATE_LIMITS,
+} from '@/lib/rate-limit';
 import { revalidatePath, unstable_noStore as noStore } from 'next/cache';
+import { Types } from 'mongoose';
 
 interface CreateCategoryInput {
-  userId: string;
+  userId?: string; // Ignored on server; always derived from session
   name: string;
   color?: string;
   icon?: string;
@@ -22,17 +30,18 @@ interface UpdateCategoryInput {
   fields?: IFieldDefinition[];
 }
 
-/**
- * Fetch all category templates belonging exclusively to a specific user
- */
-export async function getUserCategories(userId: string) {
-  noStore(); // 👈 Prevents Next.js from caching stale categories
-  try {
-    await dbConnect();
+function isValidObjectId(id?: string): id is string {
+  return typeof id === 'string' && Types.ObjectId.isValid(id);
+}
 
-    if (!userId) {
-      throw new Error('Unauthorized: Missing user ID.');
-    }
+/**
+ * Fetch all category templates belonging exclusively to the authenticated user
+ */
+export async function getUserCategories(_clientUserId?: string) {
+  noStore(); // Prevents Next.js from caching stale categories
+  try {
+    const userId = await requireUserId();
+    await dbConnect();
 
     const categories = await Category.find({ userId }).sort({ name: 1 }).lean();
     return JSON.parse(JSON.stringify(categories));
@@ -47,23 +56,30 @@ export async function getUserCategories(userId: string) {
  */
 export async function createCategory(data: CreateCategoryInput) {
   try {
+    const userId = await requireUserId();
+    const ip = await getClientIp();
+    await enforceRateLimit(
+      'create-category',
+      `${userId}:${ip}`,
+      RATE_LIMITS.createCategory
+    );
     await dbConnect();
 
-    if (!data.userId) {
-      throw new Error('Unauthorized: Missing user ID.');
+    if (!data || typeof data !== 'object') {
+      throw new Error('Invalid category payload.');
     }
 
-    if (!data.name || !data.name.trim()) {
-      throw new Error('Category name is required.');
-    }
+    const validated = validateCategoryPayload(data as Record<string, any>, {
+      partial: false,
+    });
 
     const newCategory = await Category.create({
-      userId: data.userId,
-      name: data.name.trim(),
-      color: data.color || '#3B82F6',
-      icon: data.icon || '📁',
-      defaultTags: data.defaultTags || [],
-      fields: data.fields || [],
+      userId,
+      name: validated.name,
+      color: validated.color || '#3B82F6',
+      icon: validated.icon || '📁',
+      defaultTags: validated.defaultTags ?? [],
+      fields: validated.fields ?? [],
     });
 
     revalidatePath('/dashboard');
@@ -81,18 +97,15 @@ export async function createCategory(data: CreateCategoryInput) {
 }
 
 /**
- * Duplicate an existing category template for the user
+ * Duplicate an existing category template for the authenticated user
  */
-export async function duplicateCategory(categoryId: string, userId: string) {
+export async function duplicateCategory(categoryId: string, _clientUserId?: string) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
 
-    if (!userId) {
-      throw new Error('Unauthorized: Missing user ID.');
-    }
-
-    if (!categoryId) {
-      throw new Error('Category ID is required.');
+    if (!isValidObjectId(categoryId)) {
+      throw new Error('Invalid category ID.');
     }
 
     const sourceCategory = (await Category.findOne({ _id: categoryId, userId }).lean()) as any;
@@ -141,51 +154,66 @@ export async function duplicateCategory(categoryId: string, userId: string) {
 }
 
 /**
- * Update an existing category template
+ * Update an existing category template owned by the authenticated user
  */
 export async function updateCategory(categoryId: string, data: UpdateCategoryInput) {
-  console.log('🚨 updateCategory server action CALLED with ID:', categoryId, 'Data:', data);
-
   try {
+    const userId = await requireUserId();
     await dbConnect();
 
-    if (!categoryId) {
-      throw new Error('Category ID is required.');
+    if (!isValidObjectId(categoryId)) {
+      throw new Error('Invalid category ID.');
     }
 
-    const oldCategory = await Category.findById(categoryId);
+    if (!data || typeof data !== 'object') {
+      throw new Error('Invalid category update payload.');
+    }
+
+    const validated = validateCategoryPayload(data as Record<string, any>, {
+      partial: true,
+    });
+
+    const oldCategory = await Category.findOne({ _id: categoryId, userId });
     if (!oldCategory) {
-      throw new Error('Category not found.');
+      throw new Error('Category not found or unauthorized.');
     }
     const oldFields = oldCategory.fields || [];
 
-    const updatedCategory = await Category.findByIdAndUpdate(
-      categoryId,
+    const updatedCategory = await Category.findOneAndUpdate(
+      { _id: categoryId, userId },
       {
-        ...(data.name !== undefined && { name: data.name.trim() }),
-        ...(data.color !== undefined && { color: data.color }),
-        ...(data.icon !== undefined && { icon: data.icon }),
-        ...(data.defaultTags !== undefined && { defaultTags: data.defaultTags }),
-        ...(data.fields !== undefined && { fields: data.fields }),
+        $set: {
+          ...(validated.name !== undefined && { name: validated.name }),
+          ...(validated.color !== undefined && { color: validated.color }),
+          ...(validated.icon !== undefined && { icon: validated.icon }),
+          ...(validated.defaultTags !== undefined && { defaultTags: validated.defaultTags }),
+          ...(validated.fields !== undefined && { fields: validated.fields }),
+        },
       },
       { new: true }
     );
 
     if (!updatedCategory) {
-      throw new Error('Category not found.');
+      throw new Error('Category not found or unauthorized.');
     }
+
+    const categoryObjectId = new Types.ObjectId(categoryId);
+    const logFilter = {
+      userId,
+      $or: [{ categoryId: categoryObjectId }, { categoryId }],
+    };
 
     const logUpdateFields: any = {};
-    if (data.name !== undefined) logUpdateFields.categoryName = data.name.trim();
-    if (data.icon !== undefined) logUpdateFields.categoryIcon = data.icon;
-    if (data.color !== undefined) logUpdateFields.categoryColor = data.color;
+    if (validated.name !== undefined) logUpdateFields.categoryName = validated.name;
+    if (validated.icon !== undefined) logUpdateFields.categoryIcon = validated.icon;
+    if (validated.color !== undefined) logUpdateFields.categoryColor = validated.color;
 
     if (Object.keys(logUpdateFields).length > 0) {
-      await Log.updateMany({ categoryId: categoryId }, { $set: logUpdateFields });
+      await Log.updateMany(logFilter, { $set: logUpdateFields });
     }
 
-    if (data.fields !== undefined) {
-      const logs = await Log.find({ categoryId: categoryId });
+    if (validated.fields !== undefined) {
+      const logs = await Log.find(logFilter);
       const newFields = updatedCategory.fields || [];
 
       for (const log of logs) {
@@ -255,25 +283,32 @@ export async function updateCategory(categoryId: string, data: UpdateCategoryInp
 }
 
 /**
- * Delete a category template by ID and reassign associated logs to General Log
+ * Delete a category template owned by the authenticated user
+ * and reassign its associated logs to General Log
  */
-export async function deleteCategory(categoryId: string) {
+export async function deleteCategory(categoryId: string, _clientUserId?: string) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
 
-    if (!categoryId) {
-      throw new Error('Category ID is required.');
+    if (!isValidObjectId(categoryId)) {
+      throw new Error('Invalid category ID.');
     }
 
-    const deletedCategory = await Category.findByIdAndDelete(categoryId);
+    const deletedCategory = await Category.findOneAndDelete({ _id: categoryId, userId });
 
     if (!deletedCategory) {
-      throw new Error('Category not found.');
+      throw new Error('Category not found or unauthorized.');
     }
 
-    // 🚀 Reassign any logs previously tied to this deleted category to General Log
+    const categoryObjectId = new Types.ObjectId(categoryId);
+
+    // Reassign logs owned by this user that referenced this category to General Log
     await Log.updateMany(
-      { categoryId: categoryId },
+      {
+        userId,
+        $or: [{ categoryId: categoryObjectId }, { categoryId }],
+      },
       {
         $unset: { categoryId: '' },
         $set: {

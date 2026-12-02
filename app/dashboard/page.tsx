@@ -4,7 +4,7 @@ import { getFilteredLogs } from '@/lib/actions/logActions';
 import { getUserCategories } from '@/lib/actions/categoryActions';
 import DashboardClient from '@/components/DashboardClient';
 
-export const instant = false;
+// export const instant = false;
 
 export default async function DashboardPage({
   searchParams,

@@ -5,7 +5,7 @@ import { getFilteredLogs } from '@/lib/actions/logActions';
 import { getUserCategories } from '@/lib/actions/categoryActions';
 import FieldValueExplorer from '@/components/FieldValueExplorer';
 
-export const instant = false;
+// export const instant = false;
 
 export default async function ExplorerPage() {
   const session = await auth();

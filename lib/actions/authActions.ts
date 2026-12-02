@@ -5,6 +5,11 @@ import dbConnect from '@/lib/mongodb';
 import { User } from '@/lib/models/User';
 import bcrypt from 'bcryptjs';
 import { Resend } from 'resend';
+import {
+  enforceRateLimit,
+  getClientIp,
+  RATE_LIMITS,
+} from '@/lib/rate-limit';
 
 const resend = process.env.RESEND_API_KEY
   ? new Resend(process.env.RESEND_API_KEY)
@@ -14,22 +19,57 @@ function hashResetToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
+function getAppBaseUrl(): string {
+  const configured =
+    process.env.NEXT_PUBLIC_APP_URL ||
+    process.env.AUTH_URL ||
+    process.env.NEXTAUTH_URL;
+
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+
+  if (process.env.NODE_ENV !== 'production') {
+    return 'http://localhost:3000';
+  }
+
+  throw new Error('Application base URL is not configured.');
+}
+
 export async function registerUser(formData: {
   name: string;
   email: string;
   password: string;
 }) {
   try {
+    const ip = await getClientIp();
+    const name = typeof formData?.name === 'string' ? formData.name.trim() : '';
+    const normalizedEmail =
+      typeof formData?.email === 'string' ? formData.email.trim().toLowerCase() : '';
+    const password = typeof formData?.password === 'string' ? formData.password : '';
+
+    await enforceRateLimit(
+      'register',
+      `${ip}:${normalizedEmail || 'no-email'}`,
+      RATE_LIMITS.register
+    );
+
     await dbConnect();
 
-    const { name, email, password } = formData;
-
-    if (!name || !email || !password) {
+    if (!name || !normalizedEmail || !password) {
       throw new Error('Please fill in all fields.');
     }
 
+    if (name.length > 100) {
+      throw new Error('Name must be 100 characters or fewer.');
+    }
+
+    if (password.length < 6) {
+      throw new Error('Password must be at least 6 characters.');
+    }
+
     // Check if user already exists
-    const existingUser = await User.findOne({ email: email.toLowerCase() });
+    const existingUser = await User.findOne({ email: normalizedEmail }).lean();
     if (existingUser) {
       throw new Error('An account with this email already exists.');
     }
@@ -40,7 +80,7 @@ export async function registerUser(formData: {
     // Create the new user
     await User.create({
       name,
-      email: email.toLowerCase(),
+      email: normalizedEmail,
       password: hashedPassword,
     });
 
@@ -53,9 +93,17 @@ export async function registerUser(formData: {
 
 export async function requestPasswordReset(email: string) {
   try {
+    const ip = await getClientIp();
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+
+    await enforceRateLimit(
+      'password-reset-request',
+      `${ip}:${normalizedEmail || 'no-email'}`,
+      RATE_LIMITS.passwordResetRequest
+    );
+
     await dbConnect();
 
-    const normalizedEmail = email?.trim().toLowerCase();
     if (!normalizedEmail) {
       throw new Error('Please enter a valid email address.');
     }
@@ -73,10 +121,7 @@ export async function requestPasswordReset(email: string) {
     user.resetPasswordExpires = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
     await user.save();
 
-    const baseUrl =
-      process.env.NEXT_PUBLIC_APP_URL ||
-      process.env.NEXTAUTH_URL ||
-      'http://localhost:3000';
+    const baseUrl = getAppBaseUrl();
     const resetUrl = `${baseUrl}/reset-password?token=${rawToken}`;
 
     if (resend) {
@@ -107,7 +152,7 @@ export async function requestPasswordReset(email: string) {
         console.error('Resend email error:', error);
         throw new Error('Failed to send reset email. Please try again later.');
       }
-    } else {
+    } else if (process.env.NODE_ENV !== 'production') {
       console.log(`[Password Reset] Reset link for ${user.email}: ${resetUrl}`);
     }
 
@@ -120,17 +165,26 @@ export async function requestPasswordReset(email: string) {
 
 export async function resetPassword(token: string, newPassword: string) {
   try {
+    const ip = await getClientIp();
+    const cleanToken = typeof token === 'string' ? token.trim() : '';
+
+    await enforceRateLimit(
+      'password-reset-confirm',
+      `${ip}:${cleanToken.slice(0, 12) || 'no-token'}`,
+      RATE_LIMITS.passwordResetConfirm
+    );
+
     await dbConnect();
 
-    if (!token || typeof token !== 'string') {
+    if (!cleanToken) {
       throw new Error('Invalid or missing reset token.');
     }
 
-    if (!newPassword || newPassword.length < 6) {
+    if (typeof newPassword !== 'string' || newPassword.length < 6) {
       throw new Error('New password must be at least 6 characters.');
     }
 
-    const hashedToken = hashResetToken(token.trim());
+    const hashedToken = hashResetToken(cleanToken);
     const user = await User.findOne({
       resetPasswordToken: hashedToken,
       resetPasswordExpires: { $gt: new Date() },

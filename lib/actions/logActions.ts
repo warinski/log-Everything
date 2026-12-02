@@ -3,11 +3,18 @@
 import dbConnect from '@/lib/mongodb';
 import { Log } from '@/lib/models/Log';
 import { Category } from '@/lib/models/Category';
+import { requireUserId } from '@/lib/auth-helpers';
+import { validateLogPayload } from '@/lib/validation';
+import {
+  enforceRateLimit,
+  getClientIp,
+  RATE_LIMITS,
+} from '@/lib/rate-limit';
 import { revalidatePath } from 'next/cache';
 import { Types } from 'mongoose';
 
 interface CreateLogInput {
-  userId: string;
+  userId?: string; // Ignored on server; always derived from session
   categoryId?: string;
   categoryName?: string;
   categoryIcon?: string;
@@ -17,6 +24,10 @@ interface CreateLogInput {
   tags?: string[];
   attributes?: Record<string, any>;
   timestamp?: Date;
+}
+
+function isValidObjectId(id?: string): id is string {
+  return typeof id === 'string' && Types.ObjectId.isValid(id);
 }
 
 function matchesSearchQuery(log: any, rawQuery: string, matchingCategoryIds: Set<string>): boolean {
@@ -66,30 +77,51 @@ function matchesSearchQuery(log: any, rawQuery: string, matchingCategoryIds: Set
 
 export async function createLog(data: CreateLogInput) {
   try {
+    const userId = await requireUserId();
+    const ip = await getClientIp();
+    await enforceRateLimit('create-log', `${userId}:${ip}`, RATE_LIMITS.createLog);
     await dbConnect();
 
-    let categoryIcon = data.categoryIcon || '';
-    let categoryColor = data.categoryColor || '';
-
-    if (data.categoryId) {
-      const category = await Category.findById(data.categoryId);
-      if (category) {
-        categoryIcon = category.icon || '';
-        categoryColor = category.color || '';
-      }
+    if (!data || typeof data !== 'object') {
+      throw new Error('Invalid log payload.');
     }
 
+    let categoryId: string | undefined;
+    let categoryName = data.categoryName || undefined;
+    let categoryIcon = data.categoryIcon || '';
+    let categoryColor = data.categoryColor || '';
+    let categoryFields: any[] = [];
+
+    if (data.categoryId) {
+      if (!isValidObjectId(data.categoryId)) {
+        throw new Error('Invalid category ID.');
+      }
+      const category = (await Category.findOne({ _id: data.categoryId, userId }).lean()) as any;
+      if (!category) {
+        throw new Error('Category not found or unauthorized.');
+      }
+      categoryId = String(category._id);
+      categoryName = category.name || categoryName;
+      categoryIcon = category.icon || '';
+      categoryColor = category.color || '';
+      categoryFields = Array.isArray(category.fields) ? category.fields : [];
+    }
+
+    const validated = validateLogPayload(data as Record<string, any>, categoryFields, {
+      partial: false,
+    });
+
     const newLog = await Log.create({
-      userId: data.userId,
-      categoryId: data.categoryId || undefined,
-      categoryName: data.categoryName || undefined,
+      userId,
+      categoryId,
+      categoryName: validated.categoryName ?? categoryName,
       categoryIcon,
       categoryColor,
-      title: data.title,
-      notes: data.notes || '',
-      tags: data.tags || [],
-      attributes: data.attributes || {},
-      timestamp: data.timestamp || new Date(),
+      title: validated.title,
+      notes: validated.notes ?? '',
+      tags: validated.tags ?? [],
+      attributes: validated.attributes ?? {},
+      timestamp: validated.timestamp ?? new Date(),
     } as any);
 
     revalidatePath('/dashboard');
@@ -100,28 +132,77 @@ export async function createLog(data: CreateLogInput) {
   }
 }
 
-export async function updateLog(logId: string, userId: string, data: Partial<CreateLogInput>) {
+export async function updateLog(
+  logId: string,
+  _clientUserIdOrData?: string | Partial<CreateLogInput>,
+  maybeData?: Partial<CreateLogInput>
+) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
 
-    let categoryIcon = data.categoryIcon;
-    let categoryColor = data.categoryColor;
+    if (!isValidObjectId(logId)) {
+      throw new Error('Invalid log ID.');
+    }
 
-    if (data.categoryId) {
-      const category = await Category.findById(data.categoryId);
-      if (category) {
+    const existingLog = (await Log.findOne({ _id: logId, userId }).lean()) as any;
+    if (!existingLog) {
+      throw new Error('Log not found or unauthorized.');
+    }
+
+    // Support both updateLog(logId, data) and legacy updateLog(logId, userId, data)
+    const rawData = (
+      typeof _clientUserIdOrData === 'string' ? maybeData : _clientUserIdOrData
+    ) || {};
+
+    const { userId: _ignoredUserId, ...safeData } = rawData as Partial<CreateLogInput>;
+
+    let categoryId: string | undefined = existingLog.categoryId
+      ? String(existingLog.categoryId)
+      : undefined;
+    let categoryIcon = safeData.categoryIcon ?? existingLog.categoryIcon ?? '';
+    let categoryColor = safeData.categoryColor ?? existingLog.categoryColor ?? '';
+    let categoryName = safeData.categoryName ?? existingLog.categoryName;
+    let categoryFields: any[] = [];
+
+    const targetCategoryId =
+      safeData.categoryId !== undefined ? safeData.categoryId : categoryId;
+
+    if (targetCategoryId) {
+      if (!isValidObjectId(targetCategoryId)) {
+        throw new Error('Invalid category ID.');
+      }
+      const category = (await Category.findOne({ _id: targetCategoryId, userId }).lean()) as any;
+      if (!category) {
+        throw new Error('Category not found or unauthorized.');
+      }
+      categoryId = String(category._id);
+      if (safeData.categoryId !== undefined) {
+        categoryName = category.name || categoryName;
         categoryIcon = category.icon || '';
         categoryColor = category.color || '';
       }
+      categoryFields = Array.isArray(category.fields) ? category.fields : [];
+    }
+
+    const validated = validateLogPayload(safeData as Record<string, any>, categoryFields, {
+      partial: true,
+    });
+
+    const updateFields: Record<string, any> = {
+      ...validated,
+      categoryName,
+      categoryIcon,
+      categoryColor,
+    };
+
+    if (safeData.categoryId !== undefined) {
+      updateFields.categoryId = categoryId;
     }
 
     const updatedLog = await Log.findOneAndUpdate(
       { _id: logId, userId },
-      {
-        ...data,
-        ...(categoryIcon !== undefined && { categoryIcon }),
-        ...(categoryColor !== undefined && { categoryColor }),
-      } as any,
+      { $set: updateFields } as any,
       { new: true }
     );
 
@@ -138,27 +219,35 @@ export async function updateLog(logId: string, userId: string, data: Partial<Cre
 }
 
 /**
- * Duplicate an existing log entry by ID
+ * Duplicate an existing log entry owned by the current user
  */
-export async function duplicateLog(logId: string, userId: string) {
+export async function duplicateLog(logId: string, _clientUserId?: string) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
 
-    const sourceLog = (await Log.findById(logId).lean()) as any;
+    if (!isValidObjectId(logId)) {
+      throw new Error('Invalid log ID.');
+    }
+
+    const sourceLog = (await Log.findOne({ _id: logId, userId }).lean()) as any;
     if (!sourceLog) {
-      throw new Error('Log not found.');
+      throw new Error('Log not found or unauthorized.');
     }
 
     const duplicatedData = {
-      userId: sourceLog.userId || userId,
+      userId,
       categoryId: sourceLog.categoryId || undefined,
       categoryName: sourceLog.categoryName || '',
       categoryIcon: sourceLog.categoryIcon || '',
       categoryColor: sourceLog.categoryColor || '',
       title: `Copy of ${sourceLog.title}`,
       notes: sourceLog.notes || '',
-      tags: sourceLog.tags || [],
-      attributes: sourceLog.attributes || {},
+      tags: Array.isArray(sourceLog.tags) ? [...sourceLog.tags] : [],
+      attributes:
+        sourceLog.attributes && typeof sourceLog.attributes === 'object'
+          ? { ...sourceLog.attributes }
+          : {},
       timestamp: new Date(),
     };
 
@@ -173,32 +262,33 @@ export async function duplicateLog(logId: string, userId: string) {
 }
 
 export async function getFilteredLogs({
-  userId,
   categoryId,
   tags,
   searchQuery,
 }: {
-  userId: string;
+  userId?: string; // Ignored on server; always derived from session
   categoryId?: string;
   tags?: string[];
   searchQuery?: string;
-}) {
+} = {}) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
 
     const query: any = { userId };
 
     if (categoryId) {
-      query.categoryId = Types.ObjectId.isValid(categoryId)
-        ? new Types.ObjectId(categoryId)
-        : categoryId;
+      if (!isValidObjectId(categoryId)) {
+        return [];
+      }
+      query.categoryId = new Types.ObjectId(categoryId);
     }
 
     if (tags && tags.length > 0) {
       query.tags = { $all: tags };
     }
 
-    const logs = await Log.find(query).sort({ timestamp: -1 }).lean();
+    const logs = await Log.find(query).sort({ timestamp: -1, createdAt: -1 }).lean();
 
     if (!searchQuery || searchQuery.trim() === '') {
       return JSON.parse(JSON.stringify(logs));
@@ -230,17 +320,24 @@ export async function getFilteredLogs({
     return JSON.parse(JSON.stringify(filteredLogs));
   } catch (error: any) {
     console.error('Error fetching filtered logs:', error);
-    return [];
+    throw new Error(error.message || 'Failed to fetch filtered logs.');
   }
 }
 
-export async function deleteLog(logId: string, userId: string) {
+export async function deleteLog(logId: string, _clientUserId?: string) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
+
+    if (!isValidObjectId(logId)) {
+      throw new Error('Invalid log ID.');
+    }
+
     const deleted = await Log.findOneAndDelete({ _id: logId, userId });
     if (!deleted) {
       throw new Error('Log not found or unauthorized.');
     }
+
     revalidatePath('/dashboard');
     return { success: true };
   } catch (error: any) {
@@ -250,7 +347,8 @@ export async function deleteLog(logId: string, userId: string) {
 }
 
 /**
- * Updates all logs referencing a specific category when the category template is renamed or restyled.
+ * Updates all logs owned by the current user that reference a specific category
+ * when the category template is renamed or restyled.
  */
 export async function updateCategoryNameInLogs(
   categoryId: string,
@@ -259,10 +357,20 @@ export async function updateCategoryNameInLogs(
   newCategoryColor?: string
 ) {
   try {
+    const userId = await requireUserId();
     await dbConnect();
 
+    if (!isValidObjectId(categoryId)) {
+      throw new Error('Invalid category ID.');
+    }
+
+    const category = await Category.findOne({ _id: categoryId, userId }).lean();
+    if (!category) {
+      throw new Error('Category not found or unauthorized.');
+    }
+
     await Log.updateMany(
-      { categoryId: categoryId },
+      { categoryId: new Types.ObjectId(categoryId), userId },
       {
         $set: {
           categoryName: newCategoryName,
