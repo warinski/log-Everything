@@ -67,6 +67,7 @@ interface PersistedAnalyticsState {
 }
 
 const ANALYTICS_SESSION_PREFIX = 'loggerlogger_analytics_state_v1:';
+const ANALYTICS_LOG_LIMIT = 500;
 
 function getAnalyticsSessionKey(userId: string): string {
   return `${ANALYTICS_SESSION_PREFIX}${userId || 'default'}`;
@@ -240,7 +241,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
       setIsLoading(true);
       const [fetchedCats, fetchedLogs, fetchedViews] = await Promise.all([
         getUserCategories(userId),
-        getFilteredLogs({ userId }),
+        getFilteredLogs({ userId, limit: ANALYTICS_LOG_LIMIT }),
         getSavedViews(userId),
       ]);
       setCategories(fetchedCats || []);
@@ -450,20 +451,26 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     const selectedSet = new Set(selectedCategories);
     const q = searchQuery.trim().toLowerCase();
 
+    let fromBound: Date | null = null;
+    if (dateFrom) {
+      fromBound = new Date(dateFrom);
+      fromBound.setHours(0, 0, 0, 0);
+    }
+
+    let toBound: Date | null = null;
+    if (dateTo) {
+      toBound = new Date(dateTo);
+      toBound.setHours(23, 59, 59, 999);
+    }
+
     return logs.filter((log: any) => {
       if (selectedSet.size > 0 && (!log.categoryId || !selectedSet.has(log.categoryId))) {
         return false;
       }
-      const logDate = getLogEffectiveDate(log);
-      if (dateFrom) {
-        const from = new Date(dateFrom);
-        from.setHours(0, 0, 0, 0);
-        if (logDate < from) return false;
-      }
-      if (dateTo) {
-        const to = new Date(dateTo);
-        to.setHours(23, 59, 59, 999);
-        if (logDate > to) return false;
+      if (fromBound || toBound) {
+        const logDate = getLogEffectiveDate(log);
+        if (fromBound && logDate < fromBound) return false;
+        if (toBound && logDate > toBound) return false;
       }
       if (q !== '') {
         const matchesText =
@@ -541,6 +548,8 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     });
   };
 
+  void handleSort;
+
   // Bridge ExplorerLogsTable's single-column toggleSort onto sortConfigs
   const handleExplorerToggleSort = useCallback(
     (columnKey: string) => {
@@ -613,15 +622,22 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
 
   // Keep draft maps synced with visible sortedLogs & explorerAttributeFields
   useEffect(() => {
-    if (sortedLogs.length === 0) return;
+    if (!showDataTable || sortedLogs.length === 0) return;
+
     setDraftTitles((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
-        if (!(log._id in next)) next[log._id] = log.title || '';
+        if (!(log._id in next)) {
+          next[log._id] = log.title || '';
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
+
     setDraftInputs((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
         for (const field of explorerAttributeFields) {
@@ -630,26 +646,37 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
             next[cellId] = normalizeFieldValue(
               resolveLogAttribute(log.attributes, field).value
             );
+            changed = true;
           }
         }
       }
-      return next;
+      return changed ? next : prev;
     });
+
     setDraftNotes((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
-        if (!(log._id in next)) next[log._id] = log.notes || '';
+        if (!(log._id in next)) {
+          next[log._id] = log.notes || '';
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
+
     setDraftTags((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
-        if (!(log._id in next)) next[log._id] = formatTagsDisplay(log.tags);
+        if (!(log._id in next)) {
+          next[log._id] = formatTagsDisplay(log.tags);
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
-  }, [sortedLogs, explorerAttributeFields]);
+  }, [showDataTable, sortedLogs, explorerAttributeFields]);
 
   const handleLogUpdated = useCallback((mergedLog: LogItem) => {
     setLogs((prev) =>
@@ -698,8 +725,9 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
               });
               if (restored) {
                 setLogs((prev: any[]) => [restored, ...prev]);
+              } else {
+                await loadData();
               }
-              await loadData();
             },
           });
         }
@@ -957,7 +985,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         <div className="flex items-center gap-2">
           <BarChart3 className="w-4 h-4 sm:w-5 sm:h-5 text-blue-600 shrink-0" />
           <h1 className="text-sm sm:text-xl font-bold tracking-tight text-gray-900">
-            Insights &amp; Analytics
+            Insights & Analytics
           </h1>
         </div>
 

@@ -26,6 +26,19 @@ interface CreateLogInput {
   timestamp?: Date;
 }
 
+const LOG_PROJECTION =
+  'userId categoryId categoryName categoryIcon categoryColor title tags notes attributes timestamp createdAt updatedAt';
+
+const DEFAULT_LOG_LIMIT = 200;
+const MAX_LOG_LIMIT = 500;
+
+function normalizeLimit(limit?: number, hasSearchQuery = false): number {
+  if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
+    return Math.min(Math.floor(limit), MAX_LOG_LIMIT);
+  }
+  return hasSearchQuery ? MAX_LOG_LIMIT : DEFAULT_LOG_LIMIT;
+}
+
 function isValidObjectId(id?: string): id is string {
   return typeof id === 'string' && Types.ObjectId.isValid(id);
 }
@@ -269,11 +282,13 @@ export async function getFilteredLogs({
   categoryId,
   tags,
   searchQuery,
+  limit,
 }: {
   userId?: string; // Ignored on server; always derived from session
   categoryId?: string;
   tags?: string[];
   searchQuery?: string;
+  limit?: number;
 } = {}) {
   try {
     const userId = await requireUserId();
@@ -292,14 +307,23 @@ export async function getFilteredLogs({
       query.tags = { $all: tags };
     }
 
-    const logs = await Log.find(query).sort({ timestamp: -1, createdAt: -1 }).lean();
+    const hasSearch = Boolean(searchQuery && searchQuery.trim() !== '');
+    const effectiveLimit = normalizeLimit(limit, hasSearch);
 
-    if (!searchQuery || searchQuery.trim() === '') {
+    const logs = await Log.find(query)
+      .select(LOG_PROJECTION)
+      .sort({ timestamp: -1, createdAt: -1 })
+      .limit(effectiveLimit)
+      .lean();
+
+    if (!hasSearch) {
       return JSON.parse(JSON.stringify(logs));
     }
 
-    const q = searchQuery.trim().toLowerCase();
-    const userCategories = (await Category.find({ userId }).lean()) as any[];
+    const q = searchQuery!.trim().toLowerCase();
+    const userCategories = (await Category.find({ userId })
+      .select('name fields.label fields.name')
+      .lean()) as any[];
     const matchingCategoryIds = new Set<string>();
 
     for (const cat of userCategories) {
@@ -318,7 +342,7 @@ export async function getFilteredLogs({
     }
 
     const filteredLogs = logs.filter((log: any) =>
-      matchesSearchQuery(log, searchQuery, matchingCategoryIds)
+      matchesSearchQuery(log, searchQuery!, matchingCategoryIds)
     );
 
     return JSON.parse(JSON.stringify(filteredLogs));

@@ -355,10 +355,7 @@ export default function FieldValueExplorer({
   );
 
   useEffect(() => {
-    if (!hasHydratedSession) return;
-    if (!activeField) {
-      return;
-    }
+    if (!hasHydratedSession || !activeField) return;
     if (
       selectedValue !== '' &&
       (selectedValue === ALL_VALUES_SENTINEL ||
@@ -386,14 +383,21 @@ export default function FieldValueExplorer({
 
   useEffect(() => {
     if (sortedLogs.length === 0) return;
+
     setDraftTitles((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
-        if (!(log._id in next)) next[log._id] = log.title || '';
+        if (!(log._id in next)) {
+          next[log._id] = log.title || '';
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
+
     setDraftInputs((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
         for (const field of attributeFields) {
@@ -402,24 +406,35 @@ export default function FieldValueExplorer({
             next[cellId] = normalizeFieldValue(
               resolveLogAttribute(log.attributes, field).value
             );
+            changed = true;
           }
         }
       }
-      return next;
+      return changed ? next : prev;
     });
+
     setDraftNotes((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
-        if (!(log._id in next)) next[log._id] = log.notes || '';
+        if (!(log._id in next)) {
+          next[log._id] = log.notes || '';
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
+
     setDraftTags((prev) => {
+      let changed = false;
       const next = { ...prev };
       for (const log of sortedLogs) {
-        if (!(log._id in next)) next[log._id] = formatTagsDisplay(log.tags);
+        if (!(log._id in next)) {
+          next[log._id] = formatTagsDisplay(log.tags);
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : prev;
     });
   }, [sortedLogs, attributeFields]);
 
@@ -591,8 +606,9 @@ export default function FieldValueExplorer({
 
         if (created) {
           onLogUpdated?.(created);
+        } else {
+          await onRefreshLogs?.();
         }
-        await onRefreshLogs?.();
         setFeedbackMessage(`Logged "${targetLog.title}" again.`);
       } catch (error) {
         console.error('Failed to log again:', error);
@@ -613,9 +629,8 @@ export default function FieldValueExplorer({
           await onDeleteLog(id);
         } else if (resolvedUserId) {
           await deleteLog(id, resolvedUserId);
+          await onRefreshLogs?.();
         }
-
-        await onRefreshLogs?.();
 
         if (deletedSnapshot && resolvedUserId) {
           const rawCategoryId =
@@ -647,8 +662,9 @@ export default function FieldValueExplorer({
               });
               if (restored) {
                 onLogUpdated?.(restored);
+              } else {
+                await onRefreshLogs?.();
               }
-              await onRefreshLogs?.();
             },
           });
         }

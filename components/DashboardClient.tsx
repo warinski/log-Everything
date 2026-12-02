@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import Link from 'next/link';
-import { useSearchParams, useRouter } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import {
   ChevronLeft,
   ChevronRight,
@@ -124,7 +124,6 @@ export default function DashboardClient({
   initialLogs = [],
   initialCategories = [],
 }: DashboardClientProps) {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const { showUndoToast } = useUndoToast();
   const urlSearchQuery = searchParams.get('search') || '';
@@ -138,7 +137,7 @@ export default function DashboardClient({
   const [currentPage, setCurrentPage] = useState(1);
   // Cards default to collapsed unless present & true in expandedLogIds
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(initialLogs.length === 0);
   const [hasHydratedSession, setHasHydratedSession] = useState(false);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -170,6 +169,11 @@ export default function DashboardClient({
   useEffect(() => {
     const saved = readPersistedDashboardState(userId);
     const restoredSearch = urlSearchQuery || saved.searchQuery || '';
+    const hasRestoredFilters = Boolean(
+      saved.selectedCategory?.trim() ||
+        (saved.selectedTags && saved.selectedTags.length > 0) ||
+        restoredSearch.trim()
+    );
 
     if (saved.selectedCategory) {
       setSelectedCategory(saved.selectedCategory);
@@ -187,9 +191,12 @@ export default function DashboardClient({
     if (saved.expandedLogIds && Object.keys(saved.expandedLogIds).length > 0) {
       setExpandedLogIds(saved.expandedLogIds);
     }
+    if (hasRestoredFilters && initialLogs.length === 0) {
+      setIsLoading(true);
+    }
 
     setHasHydratedSession(true);
-  }, [userId, urlSearchQuery]);
+  }, [userId, urlSearchQuery, initialLogs.length]);
 
   // Persist dashboard state changes to sessionStorage after hydration
   useEffect(() => {
@@ -332,7 +339,7 @@ export default function DashboardClient({
         if (seq !== requestSeqRef.current) return;
         console.error('Failed to load dashboard data:', error);
       } finally {
-        if (showSpinner) {
+        if (seq === requestSeqRef.current && showSpinner) {
           setIsLoading(false);
         }
       }
@@ -341,7 +348,9 @@ export default function DashboardClient({
   );
 
   useEffect(() => {
-    setCategories(initialCategories);
+    if (initialCategories.length > 0) {
+      setCategories(initialCategories);
+    }
   }, [initialCategories]);
 
   useEffect(() => {
@@ -354,8 +363,12 @@ export default function DashboardClient({
   useEffect(() => {
     if (!hasHydratedSession) return;
 
+    const { selectedCategory: cat, selectedTags: tags, activeSearch: search } = filtersRef.current;
+    const hasInitialFilters = Boolean(cat.trim() || tags.length > 0 || search.trim());
+    const shouldShowSpinner = !hasInitialFilters && initialLogs.length === 0;
+
     hasInitializedRef.current = true;
-    loadData(true);
+    loadData(shouldShowSpinner);
 
     const handleLogRefresh = () => {
       refreshLogs();
@@ -382,7 +395,7 @@ export default function DashboardClient({
       window.removeEventListener('categoryCreated', handleCategoryRefresh);
       window.removeEventListener('editLog', handleEditLogEvent as EventListener);
     };
-  }, [hasHydratedSession, loadData, loadCategories, refreshLogs]);
+  }, [hasHydratedSession, initialLogs.length, loadData, loadCategories, refreshLogs]);
 
   // Re-query filtered logs whenever category, tags, or search changes
   useEffect(() => {
@@ -473,7 +486,6 @@ export default function DashboardClient({
     } else {
       await createLog({ ...payload, userId });
     }
-    router.refresh();
     await refreshLogs();
   };
 
@@ -494,7 +506,6 @@ export default function DashboardClient({
 
     await createLog(newLogPayload);
     window.dispatchEvent(new CustomEvent('logCreated'));
-    router.refresh();
     await refreshLogs();
   };
 
@@ -516,23 +527,19 @@ export default function DashboardClient({
     }
 
     window.dispatchEvent(new CustomEvent('categoryCreated'));
-    router.refresh();
-    await loadCategories();
-    await refreshLogs();
+    await Promise.all([loadCategories(), refreshLogs()]);
     return result;
   };
 
-  const addTagFilter = (tag: string) => {
-    if (!selectedTags.includes(tag)) {
-      setSelectedTags([...selectedTags, tag]);
-    }
-  };
+  const addTagFilter = useCallback((tag: string) => {
+    setSelectedTags((prev) => (prev.includes(tag) ? prev : [...prev, tag]));
+  }, []);
 
-  const removeTagFilter = (tagToRemove: string) => {
-    setSelectedTags(selectedTags.filter((t) => t !== tagToRemove));
-  };
+  const removeTagFilter = useCallback((tagToRemove: string) => {
+    setSelectedTags((prev) => prev.filter((t) => t !== tagToRemove));
+  }, []);
 
-  const clearAllFilters = () => {
+  const clearAllFilters = useCallback(() => {
     setSelectedCategory('');
     setSelectedTags([]);
     setSearchQuery('');
@@ -550,42 +557,48 @@ export default function DashboardClient({
       }
     }
     refreshLogs();
-  };
+  }, [userId, urlSearchQuery, refreshLogs]);
 
-  const handleDeleteLog = async (id: string) => {
-    const deletedSnapshot = logs.find((log) => log._id === id);
+  const handleDeleteLog = useCallback(
+    async (id: string) => {
+      const deletedSnapshot = logs.find((log) => log._id === id);
 
-    try {
-      await deleteLog(id, userId);
-      setLogs((prev) => prev.filter((log) => log._id !== id));
+      try {
+        await deleteLog(id, userId);
+        setLogs((prev) => prev.filter((log) => log._id !== id));
 
-      if (deletedSnapshot) {
-        showUndoToast({
-          message: `Deleted "${deletedSnapshot.title || 'log'}"`,
-          onUndo: async () => {
-            const restored = await createLog({
-              userId,
-              categoryId: deletedSnapshot.categoryId,
-              categoryName: deletedSnapshot.categoryName,
-              categoryIcon: deletedSnapshot.categoryIcon,
-              categoryColor: deletedSnapshot.categoryColor,
-              title: deletedSnapshot.title,
-              notes: deletedSnapshot.notes,
-              tags: deletedSnapshot.tags,
-              attributes: deletedSnapshot.attributes,
-              timestamp: deletedSnapshot.timestamp
-                ? new Date(deletedSnapshot.timestamp)
-                : undefined,
-            });
-            setLogs((prev) => [restored, ...prev]);
-            router.refresh();
-          },
-        });
+        if (deletedSnapshot) {
+          showUndoToast({
+            message: `Deleted "${deletedSnapshot.title || 'log'}"`,
+            onUndo: async () => {
+              const restored = await createLog({
+                userId,
+                categoryId: deletedSnapshot.categoryId,
+                categoryName: deletedSnapshot.categoryName,
+                categoryIcon: deletedSnapshot.categoryIcon,
+                categoryColor: deletedSnapshot.categoryColor,
+                title: deletedSnapshot.title,
+                notes: deletedSnapshot.notes,
+                tags: deletedSnapshot.tags,
+                attributes: deletedSnapshot.attributes,
+                timestamp: deletedSnapshot.timestamp
+                  ? new Date(deletedSnapshot.timestamp)
+                  : undefined,
+              });
+              if (restored) {
+                setLogs((prev) => [restored, ...prev]);
+              } else {
+                await refreshLogs();
+              }
+            },
+          });
+        }
+      } catch (error) {
+        console.error('Failed to delete log:', error);
       }
-    } catch (error) {
-      console.error('Failed to delete log:', error);
-    }
-  };
+    },
+    [logs, userId, showUndoToast, refreshLogs]
+  );
 
   return (
     <div className="max-w-7xl mx-auto space-y-2.5 sm:space-y-3.5 flex flex-col h-[calc(100vh-5rem)] sm:h-[calc(100vh-7rem)] px-2 sm:px-4">
