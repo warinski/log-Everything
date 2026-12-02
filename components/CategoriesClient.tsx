@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   FolderKanban,
@@ -40,6 +40,110 @@ interface CategoriesClientProps {
   userId: string;
 }
 
+interface PersistedCategoryDraft {
+  isCreating: boolean;
+  editingCategoryId: string | null;
+  name: string;
+  icon: string;
+  color: string;
+  fields: EditableField[];
+}
+
+interface PersistedCategoriesState {
+  searchQuery: string;
+  draft: PersistedCategoryDraft | null;
+}
+
+const VALID_FIELD_TYPES = new Set<FieldType>([
+  'number',
+  'boolean',
+  'date',
+  'text',
+  'select',
+  'checkbox',
+  'time',
+  'currency',
+]);
+
+const CATEGORIES_SESSION_PREFIX = 'loggerlogger_categories_state_v1:';
+
+function getCategoriesSessionKey(userId: string): string {
+  return `${CATEGORIES_SESSION_PREFIX}${userId || 'default'}`;
+}
+
+function sanitizeEditableFields(rawFields: unknown): EditableField[] {
+  if (!Array.isArray(rawFields)) return [];
+  return rawFields
+    .filter((f): f is Record<string, any> => Boolean(f && typeof f === 'object'))
+    .map((f) => {
+      const candidateType = (f.fieldType || f.type || 'text') as FieldType;
+      const fieldType: FieldType = VALID_FIELD_TYPES.has(candidateType)
+        ? candidateType
+        : 'text';
+      const options = Array.isArray(f.options)
+        ? f.options.filter((o: unknown): o is string => typeof o === 'string')
+        : undefined;
+      return {
+        name: typeof f.name === 'string' ? f.name : '',
+        label: typeof f.label === 'string' ? f.label : '',
+        fieldType,
+        required: typeof f.required === 'boolean' ? f.required : true,
+        options,
+        optionsString:
+          typeof f.optionsString === 'string'
+            ? f.optionsString
+            : options
+              ? options.join(', ')
+              : '',
+      };
+    });
+}
+
+function readPersistedCategoriesState(userId: string): Partial<PersistedCategoriesState> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(getCategoriesSessionKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    let draft: PersistedCategoryDraft | null = null;
+    if (parsed.draft && typeof parsed.draft === 'object') {
+      const d = parsed.draft;
+      if (d.isCreating || typeof d.editingCategoryId === 'string') {
+        draft = {
+          isCreating: Boolean(d.isCreating),
+          editingCategoryId:
+            typeof d.editingCategoryId === 'string' ? d.editingCategoryId : null,
+          name: typeof d.name === 'string' ? d.name : '',
+          icon: typeof d.icon === 'string' && d.icon ? d.icon : '📁',
+          color: typeof d.color === 'string' && d.color ? d.color : '#3B82F6',
+          fields: sanitizeEditableFields(d.fields),
+        };
+      }
+    }
+
+    return {
+      searchQuery: typeof parsed.searchQuery === 'string' ? parsed.searchQuery : '',
+      draft,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedCategoriesState(
+  userId: string,
+  state: PersistedCategoriesState
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(getCategoriesSessionKey(userId), JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
+
 export default function CategoriesClient({ userId }: CategoriesClientProps) {
   const router = useRouter();
   const { showUndoToast } = useUndoToast();
@@ -48,6 +152,9 @@ export default function CategoriesClient({ userId }: CategoriesClientProps) {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const [hasHydratedSession, setHasHydratedSession] = useState(false);
+  const pendingDraftRef = useRef<PersistedCategoryDraft | null>(null);
+  const appliedDraftRef = useRef(false);
 
   // Search filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -65,6 +172,86 @@ export default function CategoriesClient({ userId }: CategoriesClientProps) {
 
   // User-friendly error state located inside the modal
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Hydrate persisted searchQuery and any in-progress modal draft from sessionStorage
+  useEffect(() => {
+    const saved = readPersistedCategoriesState(userId);
+    if (typeof saved.searchQuery === 'string') {
+      setSearchQuery(saved.searchQuery);
+    }
+    if (saved.draft) {
+      pendingDraftRef.current = saved.draft;
+    }
+    setHasHydratedSession(true);
+  }, [userId]);
+
+  // Restore saved create/edit modal draft once categories have loaded (or immediately if creating)
+  useEffect(() => {
+    if (!hasHydratedSession || appliedDraftRef.current) return;
+    const draft = pendingDraftRef.current;
+    if (!draft) {
+      appliedDraftRef.current = true;
+      return;
+    }
+
+    if (draft.isCreating) {
+      appliedDraftRef.current = true;
+      setIsCreating(true);
+      setEditingCategory(null);
+      setName(draft.name);
+      setIcon(draft.icon);
+      setColor(draft.color);
+      setFields(draft.fields);
+      return;
+    }
+
+    if (draft.editingCategoryId && !isLoading) {
+      appliedDraftRef.current = true;
+      const matchedCat =
+        categories.find((c) => String(c._id) === String(draft.editingCategoryId)) || null;
+      if (matchedCat) {
+        setEditingCategory(matchedCat);
+        setIsCreating(false);
+        setName(draft.name);
+        setIcon(draft.icon);
+        setColor(draft.color);
+        setFields(draft.fields);
+      } else {
+        pendingDraftRef.current = null;
+      }
+    }
+  }, [hasHydratedSession, isLoading, categories]);
+
+  // Persist searchQuery and active modal draft to sessionStorage
+  useEffect(() => {
+    if (!hasHydratedSession) return;
+    const isModalActive = isCreating || Boolean(editingCategory);
+    const draftToPersist: PersistedCategoryDraft | null = isModalActive
+      ? {
+          isCreating,
+          editingCategoryId: editingCategory ? String(editingCategory._id) : null,
+          name,
+          icon,
+          color,
+          fields,
+        }
+      : null;
+
+    writePersistedCategoriesState(userId, {
+      searchQuery,
+      draft: draftToPersist,
+    });
+  }, [
+    userId,
+    hasHydratedSession,
+    searchQuery,
+    isCreating,
+    editingCategory,
+    name,
+    icon,
+    color,
+    fields,
+  ]);
 
   const loadData = useCallback(async () => {
     try {
@@ -220,6 +407,7 @@ export default function CategoriesClient({ userId }: CategoriesClientProps) {
 
       setIsCreating(false);
       setEditingCategory(null);
+      setShowEmojiPicker(false);
       window.dispatchEvent(new CustomEvent('categoryCreated'));
       router.refresh();
       await loadData();
@@ -287,7 +475,7 @@ export default function CategoriesClient({ userId }: CategoriesClientProps) {
         <div className="flex items-center gap-2">
           <FolderKanban className="w-4 h-4 sm:w-5 sm:h-5 text-blue-600 shrink-0" />
           <h1 className="text-sm sm:text-xl font-bold tracking-tight text-gray-900">
-            Categories &amp; Templates
+            Categories & Templates
           </h1>
         </div>
 
@@ -444,6 +632,7 @@ export default function CategoriesClient({ userId }: CategoriesClientProps) {
                 onClick={() => {
                   setIsCreating(false);
                   setEditingCategory(null);
+                  setShowEmojiPicker(false);
                   setFormError(null);
                 }}
                 className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer disabled:opacity-50"
@@ -674,6 +863,7 @@ export default function CategoriesClient({ userId }: CategoriesClientProps) {
                 onClick={() => {
                   setIsCreating(false);
                   setEditingCategory(null);
+                  setShowEmojiPicker(false);
                   setFormError(null);
                 }}
                 className="px-4 py-2 border border-blue-100 rounded-xl font-medium text-xs text-gray-600 hover:bg-gray-50 cursor-pointer disabled:opacity-50"

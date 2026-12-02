@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { X, Trash2, AlertCircle, Calculator, Sparkles, BookmarkPlus } from 'lucide-react';
 import { LogItem } from '@/components/LogCard';
 import InlineFieldCalculator from '@/components/InlineFieldCalculator';
@@ -40,6 +40,114 @@ interface LogModalProps {
   onCreateCategory: (catData: any) => Promise<any>;
   onSuccess: () => void;
   onCategoriesRefresh?: () => Promise<void> | void;
+}
+
+interface NewCategoryFieldDraft {
+  label: string;
+  type: string;
+  required: boolean;
+  optionsString?: string;
+}
+
+interface PersistedLogModalDraft {
+  title: string;
+  selectedCategory: string;
+  notes: string;
+  tagsInput: string;
+  dynamicAttributes: Record<string, any>;
+  selectedPresetId: string | null;
+  isCreatingCategory: boolean;
+  newCatName: string;
+  newCatIcon: string;
+  newCatColor: string;
+  newFields: NewCategoryFieldDraft[];
+}
+
+const LOG_MODAL_SESSION_PREFIX = 'loggerlogger_log_modal_draft_v1:';
+
+function getDraftModeKey(initialData?: LogItem | null): string {
+  return initialData?._id ? `edit:${String(initialData._id)}` : 'create';
+}
+
+function getLogModalSessionKey(userId: string, initialData?: LogItem | null): string {
+  return `${LOG_MODAL_SESSION_PREFIX}${userId || 'default'}:${getDraftModeKey(initialData)}`;
+}
+
+function readPersistedLogModalDraft(
+  userId: string,
+  initialData?: LogItem | null
+): PersistedLogModalDraft | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(getLogModalSessionKey(userId, initialData));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const sanitizedFields: NewCategoryFieldDraft[] = Array.isArray(parsed.newFields)
+      ? parsed.newFields
+          .filter((f: unknown): f is Record<string, any> => Boolean(f && typeof f === 'object'))
+          .map((f) => ({
+            label: typeof f.label === 'string' ? f.label : '',
+            type: typeof f.type === 'string' && f.type ? f.type : 'text',
+            required: typeof f.required === 'boolean' ? f.required : true,
+            optionsString: typeof f.optionsString === 'string' ? f.optionsString : '',
+          }))
+      : [];
+
+    return {
+      title: typeof parsed.title === 'string' ? parsed.title : '',
+      selectedCategory:
+        typeof parsed.selectedCategory === 'string' ? parsed.selectedCategory : '',
+      notes: typeof parsed.notes === 'string' ? parsed.notes : '',
+      tagsInput: typeof parsed.tagsInput === 'string' ? parsed.tagsInput : '',
+      dynamicAttributes:
+        parsed.dynamicAttributes && typeof parsed.dynamicAttributes === 'object'
+          ? parsed.dynamicAttributes
+          : {},
+      selectedPresetId:
+        typeof parsed.selectedPresetId === 'string' ? parsed.selectedPresetId : null,
+      isCreatingCategory: Boolean(parsed.isCreatingCategory),
+      newCatName: typeof parsed.newCatName === 'string' ? parsed.newCatName : '',
+      newCatIcon:
+        typeof parsed.newCatIcon === 'string' && parsed.newCatIcon ? parsed.newCatIcon : '📁',
+      newCatColor:
+        typeof parsed.newCatColor === 'string' && parsed.newCatColor
+          ? parsed.newCatColor
+          : '#3B82F6',
+      newFields: sanitizedFields,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedLogModalDraft(
+  userId: string,
+  initialData: LogItem | null | undefined,
+  draft: PersistedLogModalDraft
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(
+      getLogModalSessionKey(userId, initialData),
+      JSON.stringify(draft)
+    );
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
+
+function clearPersistedLogModalDraft(
+  userId: string,
+  initialData?: LogItem | null
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(getLogModalSessionKey(userId, initialData));
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 const getLocalDateString = (date = new Date()) => {
@@ -124,13 +232,13 @@ export default function LogModal({
   const [newCatIcon, setNewCatIcon] = useState('📁');
   const [newCatColor, setNewCatColor] = useState('#3B82F6');
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
-  const [newFields, setNewFields] = useState<
-    Array<{ label: string; type: string; required: boolean; optionsString?: string }>
-  >([]);
+  const [newFields, setNewFields] = useState<NewCategoryFieldDraft[]>([]);
 
   // User-friendly error state
   const [formError, setFormError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const isHydratingDraftRef = useRef(false);
+  const lastOpenedSessionRef = useRef<string | null>(null);
 
   const activePresets = presets ?? localPresets;
 
@@ -186,7 +294,10 @@ export default function LogModal({
   }, [presets]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      lastOpenedSessionRef.current = null;
+      return;
+    }
 
     syncCategoriesFromServer();
     if (!presets) {
@@ -209,7 +320,27 @@ export default function LogModal({
   }, [isOpen, presets, syncCategoriesFromServer, syncPresetsFromServer, onCategoriesRefresh]);
 
   useEffect(() => {
-    if (initialData) {
+    if (!isOpen) return;
+    const currentSessionId = `${userId || 'default'}:${getDraftModeKey(initialData)}`;
+    if (lastOpenedSessionRef.current === currentSessionId) return;
+    lastOpenedSessionRef.current = currentSessionId;
+
+    isHydratingDraftRef.current = true;
+    const savedDraft = readPersistedLogModalDraft(userId, initialData);
+
+    if (savedDraft) {
+      setTitle(savedDraft.title);
+      setSelectedCategory(savedDraft.selectedCategory);
+      setNotes(savedDraft.notes);
+      setTagsInput(savedDraft.tagsInput);
+      setDynamicAttributes(savedDraft.dynamicAttributes);
+      setSelectedPresetId(savedDraft.selectedPresetId);
+      setIsCreatingCategory(savedDraft.isCreatingCategory);
+      setNewCatName(savedDraft.newCatName);
+      setNewCatIcon(savedDraft.newCatIcon);
+      setNewCatColor(savedDraft.newCatColor);
+      setNewFields(savedDraft.newFields);
+    } else if (initialData) {
       const rawCatId =
         typeof initialData.categoryId === 'object' && initialData.categoryId !== null
           ? (initialData.categoryId as any)._id ||
@@ -221,22 +352,72 @@ export default function LogModal({
       setNotes(initialData.notes || '');
       setTagsInput(initialData.tags ? initialData.tags.join(', ') : '');
       setDynamicAttributes(initialData.attributes || {});
+      setSelectedPresetId(null);
+      setIsCreatingCategory(false);
+      setNewCatName('');
+      setNewCatIcon('📁');
+      setNewCatColor('#3B82F6');
+      setNewFields([]);
     } else {
       setTitle('');
       setSelectedCategory('');
       setNotes('');
       setTagsInput('');
       setDynamicAttributes({});
+      setSelectedPresetId(null);
+      setIsCreatingCategory(false);
+      setNewCatName('');
+      setNewCatIcon('📁');
+      setNewCatColor('#3B82F6');
+      setNewFields([]);
     }
-    setSelectedPresetId(null);
+
     setIsSavingPresetForm(false);
     setPresetName('');
     setPresetFeedback(null);
     setOpenCalcFieldKey(null);
-    setIsCreatingCategory(false);
     setShowEmojiPicker(false);
     setFormError(null);
-  }, [initialData, isOpen]);
+
+    const timer = window.setTimeout(() => {
+      isHydratingDraftRef.current = false;
+    }, 0);
+
+    return () => window.clearTimeout(timer);
+  }, [initialData, isOpen, userId]);
+
+  // Persist log modal draft changes to sessionStorage while open
+  useEffect(() => {
+    if (!isOpen || isHydratingDraftRef.current) return;
+    writePersistedLogModalDraft(userId, initialData, {
+      title,
+      selectedCategory,
+      notes,
+      tagsInput,
+      dynamicAttributes,
+      selectedPresetId,
+      isCreatingCategory,
+      newCatName,
+      newCatIcon,
+      newCatColor,
+      newFields,
+    });
+  }, [
+    isOpen,
+    userId,
+    initialData,
+    title,
+    selectedCategory,
+    notes,
+    tagsInput,
+    dynamicAttributes,
+    selectedPresetId,
+    isCreatingCategory,
+    newCatName,
+    newCatIcon,
+    newCatColor,
+    newFields,
+  ]);
 
   const matchingPresets = useMemo(() => {
     if (!selectedCategory) return activePresets;
@@ -414,13 +595,13 @@ export default function LogModal({
     }
     setFormError(null);
 
-    // 🔍 Input Validation: Check Title
+    // Input Validation: Check Title
     if (!title.trim()) {
       setFormError('Title is required for log entries.');
       return;
     }
 
-    // 🔍 Input Validation: Check Required Dynamic Attributes
+    // Input Validation: Check Required Dynamic Attributes
     if (activeCategoryTemplate?.fields && activeCategoryTemplate.fields.length > 0) {
       for (const field of activeCategoryTemplate.fields) {
         if (field.required) {
@@ -459,6 +640,7 @@ export default function LogModal({
       };
 
       await onSaveLog(logData, Boolean(initialData), initialData?._id);
+      clearPersistedLogModalDraft(userId, initialData);
       window.dispatchEvent(new CustomEvent('logCreated'));
       onSuccess();
       onClose();
@@ -996,8 +1178,8 @@ export default function LogModal({
                           fieldType === 'date'
                             ? 'date'
                             : fieldType === 'time'
-                            ? 'time'
-                            : 'text'
+                              ? 'time'
+                              : 'text'
                         }
                         required={field.required}
                         value={

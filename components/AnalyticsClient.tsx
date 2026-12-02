@@ -49,6 +49,85 @@ interface AnalyticsClientProps {
   userId: string;
 }
 
+interface PersistedAnalyticsState {
+  selectedCategories: string[];
+  searchQuery: string;
+  dateFrom: string;
+  dateTo: string;
+  activeViewId: string | null;
+  lastAppliedViewId: string | null;
+  timelineGranularity: TrendGranularity;
+  timelineMetricKey: string;
+  breakdownFieldKey: string;
+  breakdownMetricKey: string;
+  hiddenCardKeys: AnalyticsCardKey[];
+  selectedPieFieldKey: string;
+  showDataTable: boolean;
+  sortConfigs: SortConfig[];
+}
+
+const ANALYTICS_SESSION_PREFIX = 'loggerlogger_analytics_state_v1:';
+
+function getAnalyticsSessionKey(userId: string): string {
+  return `${ANALYTICS_SESSION_PREFIX}${userId || 'default'}`;
+}
+
+function readPersistedAnalyticsState(userId: string): Partial<PersistedAnalyticsState> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(getAnalyticsSessionKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const validGranularities: TrendGranularity[] = ['day', 'week', 'month'];
+    const granularity: TrendGranularity = validGranularities.includes(parsed.timelineGranularity)
+      ? parsed.timelineGranularity
+      : 'day';
+
+    return {
+      selectedCategories: Array.isArray(parsed.selectedCategories)
+        ? parsed.selectedCategories.filter((id: unknown): id is string => typeof id === 'string')
+        : [],
+      searchQuery: typeof parsed.searchQuery === 'string' ? parsed.searchQuery : '',
+      dateFrom: typeof parsed.dateFrom === 'string' ? parsed.dateFrom : '',
+      dateTo: typeof parsed.dateTo === 'string' ? parsed.dateTo : '',
+      activeViewId: typeof parsed.activeViewId === 'string' ? parsed.activeViewId : null,
+      lastAppliedViewId:
+        typeof parsed.lastAppliedViewId === 'string' ? parsed.lastAppliedViewId : null,
+      timelineGranularity: granularity,
+      timelineMetricKey:
+        typeof parsed.timelineMetricKey === 'string' && parsed.timelineMetricKey
+          ? parsed.timelineMetricKey
+          : '__count__',
+      breakdownFieldKey:
+        typeof parsed.breakdownFieldKey === 'string' ? parsed.breakdownFieldKey : '',
+      breakdownMetricKey:
+        typeof parsed.breakdownMetricKey === 'string' ? parsed.breakdownMetricKey : '',
+      hiddenCardKeys: Array.isArray(parsed.hiddenCardKeys)
+        ? (parsed.hiddenCardKeys as AnalyticsCardKey[])
+        : [],
+      selectedPieFieldKey:
+        typeof parsed.selectedPieFieldKey === 'string' ? parsed.selectedPieFieldKey : '',
+      showDataTable: Boolean(parsed.showDataTable),
+      sortConfigs: Array.isArray(parsed.sortConfigs)
+        ? (parsed.sortConfigs as SortConfig[])
+        : [],
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedAnalyticsState(userId: string, state: PersistedAnalyticsState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(getAnalyticsSessionKey(userId), JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
+
 export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   const searchParams = useSearchParams();
   const requestedViewId = searchParams.get('view');
@@ -58,6 +137,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   const [categories, setCategories] = useState<CategoryTemplate[]>([]);
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [hasHydratedSession, setHasHydratedSession] = useState(false);
 
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -68,6 +148,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [lastAppliedViewId, setLastAppliedViewId] = useState<string | null>(null);
   const [deletedView, setDeletedView] = useState<SavedAnalyticsView | null>(null);
+  const [isSavingView, setIsSavingView] = useState(false);
 
   const [timelineGranularity, setTimelineGranularity] = useState<TrendGranularity>('day');
   const [timelineMetricKey, setTimelineMetricKey] = useState<string>('__count__');
@@ -80,9 +161,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
 
   const [selectedPieFieldKey, setSelectedPieFieldKey] = useState<string>('');
   const [showDataTable, setShowDataTable] = useState<boolean>(false);
-  const [sortConfigs, setSortConfigs] = useState<SortConfig[]>([
-    { key: 'timestamp', direction: 'desc' },
-  ]);
+  const [sortConfigs, setSortConfigs] = useState<SortConfig[]>([]);
 
   // Inline edit draft & save state for ExplorerLogsTable
   const [draftTitles, setDraftTitles] = useState<Record<string, string>>({});
@@ -90,6 +169,67 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   const [draftNotes, setDraftNotes] = useState<Record<string, string>>({});
   const [draftTags, setDraftTags] = useState<Record<string, string>>({});
   const [savingCellKey, setSavingCellKey] = useState<string | null>(null);
+
+  // Hydrate persisted analytics inputs & view controls from sessionStorage
+  useEffect(() => {
+    const saved = readPersistedAnalyticsState(userId);
+    if (saved.selectedCategories) setSelectedCategories(saved.selectedCategories);
+    if (typeof saved.searchQuery === 'string') setSearchQuery(saved.searchQuery);
+    if (typeof saved.dateFrom === 'string') setDateFrom(saved.dateFrom);
+    if (typeof saved.dateTo === 'string') setDateTo(saved.dateTo);
+    if (saved.activeViewId !== undefined) setActiveViewId(saved.activeViewId);
+    if (saved.lastAppliedViewId !== undefined) setLastAppliedViewId(saved.lastAppliedViewId);
+    if (saved.timelineGranularity) setTimelineGranularity(saved.timelineGranularity);
+    if (saved.timelineMetricKey) setTimelineMetricKey(saved.timelineMetricKey);
+    if (typeof saved.breakdownFieldKey === 'string') setBreakdownFieldKey(saved.breakdownFieldKey);
+    if (typeof saved.breakdownMetricKey === 'string')
+      setBreakdownMetricKey(saved.breakdownMetricKey);
+    if (saved.hiddenCardKeys) setHiddenCardKeys(saved.hiddenCardKeys);
+    if (typeof saved.selectedPieFieldKey === 'string')
+      setSelectedPieFieldKey(saved.selectedPieFieldKey);
+    if (typeof saved.showDataTable === 'boolean') setShowDataTable(saved.showDataTable);
+    if (Array.isArray(saved.sortConfigs)) setSortConfigs(saved.sortConfigs);
+
+    setHasHydratedSession(true);
+  }, [userId]);
+
+  // Persist analytics state changes to sessionStorage after hydration
+  useEffect(() => {
+    if (!hasHydratedSession) return;
+    writePersistedAnalyticsState(userId, {
+      selectedCategories,
+      searchQuery,
+      dateFrom,
+      dateTo,
+      activeViewId,
+      lastAppliedViewId,
+      timelineGranularity,
+      timelineMetricKey,
+      breakdownFieldKey,
+      breakdownMetricKey,
+      hiddenCardKeys,
+      selectedPieFieldKey,
+      showDataTable,
+      sortConfigs,
+    });
+  }, [
+    userId,
+    hasHydratedSession,
+    selectedCategories,
+    searchQuery,
+    dateFrom,
+    dateTo,
+    activeViewId,
+    lastAppliedViewId,
+    timelineGranularity,
+    timelineMetricKey,
+    breakdownFieldKey,
+    breakdownMetricKey,
+    hiddenCardKeys,
+    selectedPieFieldKey,
+    showDataTable,
+    sortConfigs,
+  ]);
 
   const invalidateActiveView = useCallback(() => {
     setActiveViewId(null);
@@ -157,7 +297,8 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   const handleSaveCurrentView = useCallback(
     async (name: string) => {
       const trimmed = name.trim();
-      if (!trimmed) return;
+      if (!trimmed || isSavingView) return;
+      setIsSavingView(true);
       try {
         const createdView = await createSavedView({
           userId,
@@ -169,13 +310,17 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         setLastAppliedViewId(createdView.id);
       } catch (error) {
         console.error('Failed to save view:', error);
+      } finally {
+        setIsSavingView(false);
       }
     },
-    [userId, buildCurrentViewPayload]
+    [userId, buildCurrentViewPayload, isSavingView]
   );
 
   const handleUpdateView = useCallback(
     async (id: string) => {
+      if (isSavingView) return;
+      setIsSavingView(true);
       try {
         const updatedView = await updateSavedView(id, userId, buildCurrentViewPayload());
         setSavedViews((prev) => prev.map((v) => (v.id === id ? updatedView : v)));
@@ -183,9 +328,11 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         setLastAppliedViewId(updatedView.id);
       } catch (error) {
         console.error('Failed to update view:', error);
+      } finally {
+        setIsSavingView(false);
       }
     },
-    [userId, buildCurrentViewPayload]
+    [userId, buildCurrentViewPayload, isSavingView]
   );
 
   const handleRenameView = useCallback(
@@ -214,9 +361,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     setDateFrom(view.dateFrom || '');
     setDateTo(view.dateTo || '');
     setSortConfigs(
-      view.sortConfigs && view.sortConfigs.length > 0
-        ? (view.sortConfigs as SortConfig[])
-        : [{ key: 'timestamp', direction: 'desc' }]
+      Array.isArray(view.sortConfigs) ? (view.sortConfigs as SortConfig[]) : []
     );
     setSelectedPieFieldKey(view.pieFieldKey || '');
     setTimelineGranularity(view.timelineGranularity || 'day');
@@ -404,10 +549,10 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         columnKey === '__title__'
           ? 'title'
           : columnKey === '__tags__'
-          ? 'tags'
-          : columnKey === '__last_modified__'
-          ? 'timestamp'
-          : columnKey;
+            ? 'tags'
+            : columnKey === '__last_modified__'
+              ? 'timestamp'
+              : columnKey;
 
       setSortConfigs((prev) => {
         const current = prev[0];
@@ -417,7 +562,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         if (current.direction === 'asc') {
           return [{ key: mappedKey, direction: 'desc' }];
         }
-        return [{ key: 'timestamp', direction: 'desc' }];
+        return [];
       });
     },
     [invalidateActiveView]
@@ -430,14 +575,17 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
       primary.key === 'title'
         ? '__title__'
         : primary.key === 'tags'
-        ? '__tags__'
-        : primary.key === 'timestamp'
-        ? '__last_modified__'
-        : primary.key;
+          ? '__tags__'
+          : primary.key === 'timestamp'
+            ? '__last_modified__'
+            : primary.key;
     return { columnKey: mappedColKey, direction: primary.direction };
   }, [sortConfigs]);
 
   const sortedLogs = useMemo(() => {
+    if (sortConfigs.length === 0) {
+      return [...filteredLogs];
+    }
     const copy = [...filteredLogs];
     copy.sort((a, b) => {
       for (const config of sortConfigs) {
@@ -686,7 +834,27 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     [dynamicColumns, filteredLogs]
   );
 
+  const handleCardSortDirectionChange = useCallback(
+    (direction: 'asc' | 'desc' | 'none', fallbackFieldKey?: string) => {
+      invalidateActiveView();
+      if (direction === 'none') {
+        setSortConfigs([]);
+        return;
+      }
+      setSortConfigs((prev) => {
+        const currentKey =
+          prev[0]?.key ||
+          fallbackFieldKey ||
+          aggregates.fieldStats[0]?.key ||
+          'timestamp';
+        return [{ key: currentKey, direction }];
+      });
+    },
+    [invalidateActiveView, aggregates.fieldStats]
+  );
+
   useEffect(() => {
+    if (!hasHydratedSession || isLoading) return;
     if (aggregates.fieldStats.length === 0) return;
     if (
       !selectedPieFieldKey ||
@@ -694,7 +862,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     ) {
       setSelectedPieFieldKey(aggregates.fieldStats[0].key);
     }
-  }, [aggregates.fieldStats, selectedPieFieldKey]);
+  }, [hasHydratedSession, isLoading, aggregates.fieldStats, selectedPieFieldKey]);
 
   const activePieField = useMemo(
     () =>
@@ -781,8 +949,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     });
   };
 
-  const resetSortToTimestamp = () =>
-    setSortConfigs([{ key: 'timestamp', direction: 'desc' }]);
+  const resetSortToTimestamp = () => setSortConfigs([]);
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col space-y-4 px-2 sm:px-4 pb-12">
@@ -790,7 +957,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         <div className="flex items-center gap-2">
           <BarChart3 className="w-4 h-4 sm:w-5 sm:h-5 text-blue-600 shrink-0" />
           <h1 className="text-sm sm:text-xl font-bold tracking-tight text-gray-900">
-            Insights & Analytics
+            Insights &amp; Analytics
           </h1>
         </div>
 
@@ -827,6 +994,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         activeViewId={activeViewId}
         lastAppliedViewId={lastAppliedViewId}
         deletedView={deletedView}
+        isSaving={isSavingView}
         onApplyView={handleApplyView}
         onSaveCurrentView={handleSaveCurrentView}
         onUpdateView={handleUpdateView}
@@ -914,6 +1082,8 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
           invalidateActiveView();
           setHiddenCardKeys(nextHidden);
         }}
+        sortConfigs={sortConfigs}
+        onCardSortDirectionChange={handleCardSortDirectionChange}
         onExpandCard={(target) => {
           setModalHoveredSliceIndex(null);
           setExpandedCard(target);
@@ -1022,6 +1192,8 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
             invalidateActiveView();
             setBreakdownMetricKey(val);
           }}
+          sortConfigs={sortConfigs}
+          onCardSortDirectionChange={handleCardSortDirectionChange}
         />
       </CardExpandModal>
     </div>

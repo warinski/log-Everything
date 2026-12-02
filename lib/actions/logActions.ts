@@ -189,11 +189,14 @@ export async function updateLog(
       partial: true,
     });
 
+    const now = new Date();
     const updateFields: Record<string, any> = {
       ...validated,
       categoryName,
       categoryIcon,
       categoryColor,
+      updatedAt: now,
+      timestamp: now,
     };
 
     if (safeData.categoryId !== undefined) {
@@ -211,6 +214,7 @@ export async function updateLog(
     }
 
     revalidatePath('/dashboard');
+    revalidatePath('/dashboard/analytics');
     return JSON.parse(JSON.stringify(updatedLog));
   } catch (error: any) {
     console.error('Error updating log:', error);

@@ -25,7 +25,57 @@ interface DashboardClientProps {
   initialCategories?: CategoryTemplate[];
 }
 
+interface PersistedDashboardState {
+  selectedCategory: string;
+  selectedTags: string[];
+  searchQuery: string;
+  currentPage: number;
+  expandedLogIds: Record<string, boolean>;
+}
+
 const LOGS_PER_PAGE = 10;
+const SESSION_STORAGE_PREFIX = 'loggerlogger_dashboard_state_v1:';
+
+function getSessionStorageKey(userId: string): string {
+  return `${SESSION_STORAGE_PREFIX}${userId || 'default'}`;
+}
+
+function readPersistedDashboardState(userId: string): Partial<PersistedDashboardState> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(getSessionStorageKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    return {
+      selectedCategory: typeof parsed.selectedCategory === 'string' ? parsed.selectedCategory : '',
+      selectedTags: Array.isArray(parsed.selectedTags)
+        ? parsed.selectedTags.filter((t: unknown): t is string => typeof t === 'string')
+        : [],
+      searchQuery: typeof parsed.searchQuery === 'string' ? parsed.searchQuery : '',
+      currentPage:
+        typeof parsed.currentPage === 'number' && parsed.currentPage >= 1
+          ? Math.floor(parsed.currentPage)
+          : 1,
+      expandedLogIds:
+        parsed.expandedLogIds && typeof parsed.expandedLogIds === 'object'
+          ? parsed.expandedLogIds
+          : {},
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedDashboardState(userId: string, state: PersistedDashboardState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(getSessionStorageKey(userId), JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
 
 const getLocalDateString = (date = new Date()) => {
   const year = date.getFullYear();
@@ -89,6 +139,7 @@ export default function DashboardClient({
   // Cards default to collapsed unless present & true in expandedLogIds
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
   const [isLoading, setIsLoading] = useState(true);
+  const [hasHydratedSession, setHasHydratedSession] = useState(false);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingLog, setEditingLog] = useState<LogItem | null>(null);
@@ -100,6 +151,7 @@ export default function DashboardClient({
 
   const requestSeqRef = useRef(0);
   const hasInitializedRef = useRef(false);
+  const isFirstFilterEffectRef = useRef(true);
   const prevFilterActiveRef = useRef(false);
 
   const filtersRef = useRef({
@@ -113,6 +165,51 @@ export default function DashboardClient({
     selectedTags,
     activeSearch,
   };
+
+  // Hydrate persisted dashboard filters/search/page/expanded state from sessionStorage
+  useEffect(() => {
+    const saved = readPersistedDashboardState(userId);
+    const restoredSearch = urlSearchQuery || saved.searchQuery || '';
+
+    if (saved.selectedCategory) {
+      setSelectedCategory(saved.selectedCategory);
+    }
+    if (saved.selectedTags && saved.selectedTags.length > 0) {
+      setSelectedTags(saved.selectedTags);
+    }
+    if (restoredSearch) {
+      setSearchQuery(restoredSearch);
+      setDebouncedSearchQuery(restoredSearch);
+    }
+    if (saved.currentPage && saved.currentPage > 1) {
+      setCurrentPage(saved.currentPage);
+    }
+    if (saved.expandedLogIds && Object.keys(saved.expandedLogIds).length > 0) {
+      setExpandedLogIds(saved.expandedLogIds);
+    }
+
+    setHasHydratedSession(true);
+  }, [userId, urlSearchQuery]);
+
+  // Persist dashboard state changes to sessionStorage after hydration
+  useEffect(() => {
+    if (!hasHydratedSession) return;
+    writePersistedDashboardState(userId, {
+      selectedCategory,
+      selectedTags,
+      searchQuery,
+      currentPage,
+      expandedLogIds,
+    });
+  }, [
+    userId,
+    hasHydratedSession,
+    selectedCategory,
+    selectedTags,
+    searchQuery,
+    currentPage,
+    expandedLogIds,
+  ]);
 
   // Debounce search input by 250ms before querying the backend
   useEffect(() => {
@@ -253,8 +350,10 @@ export default function DashboardClient({
     }
   }, [initialLogs]);
 
-  // Initial load + global window events
+  // Initial load + global window events (after session hydration)
   useEffect(() => {
+    if (!hasHydratedSession) return;
+
     hasInitializedRef.current = true;
     loadData(true);
 
@@ -283,11 +382,15 @@ export default function DashboardClient({
       window.removeEventListener('categoryCreated', handleCategoryRefresh);
       window.removeEventListener('editLog', handleEditLogEvent as EventListener);
     };
-  }, [loadData, loadCategories, refreshLogs]);
+  }, [hasHydratedSession, loadData, loadCategories, refreshLogs]);
 
   // Re-query filtered logs whenever category, tags, or search changes
   useEffect(() => {
     if (!hasInitializedRef.current) return;
+    if (isFirstFilterEffectRef.current) {
+      isFirstFilterEffectRef.current = false;
+      return;
+    }
     setCurrentPage(1);
     refreshLogs();
   }, [selectedCategory, selectedTags, activeSearch, refreshLogs]);
@@ -436,8 +539,15 @@ export default function DashboardClient({
     setDebouncedSearchQuery('');
     setCurrentPage(1);
 
-    if (urlSearchQuery) {
-      window.history.pushState({}, '', '/dashboard');
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.removeItem(getSessionStorageKey(userId));
+      } catch {
+        // Ignore errors
+      }
+      if (urlSearchQuery) {
+        window.history.pushState({}, '', '/dashboard');
+      }
     }
     refreshLogs();
   };

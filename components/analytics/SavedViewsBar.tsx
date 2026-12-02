@@ -28,11 +28,12 @@ interface SavedViewsBarProps {
   lastAppliedViewId?: string | null;
   deletedView?: SavedAnalyticsView | null;
   manageHref?: string;
+  isSaving?: boolean;
   onApplyView: (view: SavedAnalyticsView) => void;
-  onSaveCurrentView: (name: string) => void;
-  onUpdateView?: (id: string) => void;
-  onRenameView?: (id: string, newName: string) => void;
-  onDeleteView: (id: string) => void;
+  onSaveCurrentView: (name: string) => Promise<void> | void;
+  onUpdateView?: (id: string) => Promise<void> | void;
+  onRenameView?: (id: string, newName: string) => Promise<void> | void;
+  onDeleteView: (id: string) => Promise<void> | void;
   onUndoDelete?: () => Promise<void> | void;
   onDismissUndoToast?: () => void;
 }
@@ -43,6 +44,7 @@ export default function SavedViewsBar({
   lastAppliedViewId,
   deletedView = null,
   manageHref = '/dashboard/saved-views',
+  isSaving = false,
   onApplyView,
   onSaveCurrentView,
   onUpdateView,
@@ -53,6 +55,7 @@ export default function SavedViewsBar({
 }: SavedViewsBarProps) {
   const [isCreating, setIsCreating] = useState(false);
   const [viewName, setViewName] = useState('');
+  const [isSubmittingSave, setIsSubmittingSave] = useState(false);
 
   const [editingViewId, setEditingViewId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
@@ -64,6 +67,8 @@ export default function SavedViewsBar({
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
   const pickerRef = useRef<HTMLDivElement | null>(null);
+
+  const isBusySaving = isSaving || isSubmittingSave;
 
   useEffect(() => {
     if (!deletedView) {
@@ -128,13 +133,29 @@ export default function SavedViewsBar({
     });
   }, [views, pickerSearch]);
 
-  const handleCreateSubmit = (e: React.FormEvent) => {
+  const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusySaving) return;
     const trimmed = viewName.trim();
     if (!trimmed) return;
-    onSaveCurrentView(trimmed);
-    setViewName('');
-    setIsCreating(false);
+    try {
+      setIsSubmittingSave(true);
+      await onSaveCurrentView(trimmed);
+      setViewName('');
+      setIsCreating(false);
+    } finally {
+      setIsSubmittingSave(false);
+    }
+  };
+
+  const handleUpdateClick = async (id: string) => {
+    if (!onUpdateView || isBusySaving) return;
+    try {
+      setIsSubmittingSave(true);
+      await onUpdateView(id);
+    } finally {
+      setIsSubmittingSave(false);
+    }
   };
 
   const startEditing = (view: SavedAnalyticsView) => {
@@ -152,7 +173,7 @@ export default function SavedViewsBar({
   const commitEditing = (id: string) => {
     const trimmed = editingName.trim();
     if (trimmed && onRenameView) {
-      onRenameView(id, trimmed);
+      void onRenameView(id, trimmed);
     }
     setEditingViewId(null);
     setEditingName('');
@@ -160,7 +181,7 @@ export default function SavedViewsBar({
 
   const handleConfirmDelete = (id: string) => {
     setConfirmingDeleteId(null);
-    onDeleteView(id);
+    void onDeleteView(id);
   };
 
   const handleUndoClick = async () => {
@@ -349,13 +370,20 @@ export default function SavedViewsBar({
         {lastAppliedView && onUpdateView && !isCreating && (
           <button
             type="button"
-            onClick={() => onUpdateView(lastAppliedView.id)}
+            disabled={isBusySaving}
+            onClick={() => void handleUpdateClick(lastAppliedView.id)}
             title={`Overwrite "${lastAppliedView.name}" with current filters, sort, and chart options`}
             aria-label={`Update ${lastAppliedView.name}`}
-            className={`absolute left-0 ${updateRightClass} top-1/2 -translate-y-1/2 z-20 h-6.5 px-2 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[11px] leading-none font-semibold hover:bg-blue-100 transition-colors cursor-pointer inline-flex items-center gap-1 shadow-xs min-w-0`}
+            className={`absolute left-0 ${updateRightClass} top-1/2 -translate-y-1/2 z-20 h-6.5 px-2 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[11px] leading-none font-semibold hover:bg-blue-100 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1 shadow-xs min-w-0`}
           >
-            <Save className="w-3 h-3 shrink-0" />
-            <span className="truncate">Update “{lastAppliedView.name}”</span>
+            {isBusySaving ? (
+              <Loader2 className="w-3 h-3 shrink-0 animate-spin" />
+            ) : (
+              <Save className="w-3 h-3 shrink-0" />
+            )}
+            <span className="truncate">
+              {isBusySaving ? 'Updating...' : `Update “${lastAppliedView.name}”`}
+            </span>
           </button>
         )}
 
@@ -368,27 +396,37 @@ export default function SavedViewsBar({
               <input
                 type="text"
                 value={viewName}
+                disabled={isBusySaving}
                 onChange={(e) => setViewName(e.target.value)}
                 placeholder="View name..."
                 autoFocus
                 style={{ fontSize: '11px' }}
-                className="h-6.5 text-[11px] leading-tight bg-white border border-blue-300 rounded-md px-2 text-gray-800 focus:outline-none focus:border-blue-500 flex-1 min-w-0 shadow-2xs"
+                className="h-6.5 text-[11px] leading-tight bg-white border border-blue-300 rounded-md px-2 text-gray-800 focus:outline-none focus:border-blue-500 flex-1 min-w-0 shadow-2xs disabled:opacity-60"
               />
               <button
                 type="submit"
+                disabled={isBusySaving || !viewName.trim()}
                 aria-label="Confirm save view"
-                className="h-6.5 px-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold hover:bg-blue-700 cursor-pointer flex items-center shrink-0"
+                className="h-6.5 px-1.5 rounded-md bg-blue-600 text-white text-[11px] font-semibold hover:bg-blue-700 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1 shrink-0"
               >
-                <Check className="w-3 h-3" />
+                {isBusySaving ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Saving...</span>
+                  </>
+                ) : (
+                  <Check className="w-3 h-3" />
+                )}
               </button>
               <button
                 type="button"
+                disabled={isBusySaving}
                 onClick={() => {
                   setIsCreating(false);
                   setViewName('');
                 }}
                 aria-label="Cancel save view"
-                className="h-6.5 px-1.5 rounded-md bg-gray-100 text-gray-600 text-[11px] font-semibold hover:bg-gray-200 cursor-pointer flex items-center shrink-0"
+                className="h-6.5 px-1.5 rounded-md bg-gray-100 text-gray-600 text-[11px] font-semibold hover:bg-gray-200 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed flex items-center shrink-0"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -396,11 +434,21 @@ export default function SavedViewsBar({
           ) : (
             <button
               type="button"
+              disabled={isBusySaving}
               onClick={() => setIsCreating(true)}
-              className="h-6.5 px-2.5 rounded-md bg-blue-600 text-white text-[11px] leading-none font-semibold hover:bg-blue-700 transition-colors cursor-pointer flex items-center gap-1 shrink-0"
+              className="h-6.5 px-2.5 rounded-md bg-blue-600 text-white text-[11px] leading-none font-semibold hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1 shrink-0"
             >
-              <Plus className="w-3 h-3" />
-              <span>Save View</span>
+              {isBusySaving ? (
+                <>
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>Saving...</span>
+                </>
+              ) : (
+                <>
+                  <Plus className="w-3 h-3" />
+                  <span>Save View</span>
+                </>
+              )}
             </button>
           )}
 
@@ -424,12 +472,17 @@ export default function SavedViewsBar({
       {lastAppliedView && onUpdateView && !isCreating && (
         <button
           type="button"
-          onClick={() => onUpdateView(lastAppliedView.id)}
+          disabled={isBusySaving}
+          onClick={() => void handleUpdateClick(lastAppliedView.id)}
           title={`Overwrite "${lastAppliedView.name}" with current filters, sort, and chart options`}
-          className="h-7 px-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-700 text-xs font-semibold hover:bg-blue-100 transition-colors cursor-pointer flex items-center gap-1"
+          className="h-7 px-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-700 text-xs font-semibold hover:bg-blue-100 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1"
         >
-          <Save className="w-3 h-3" />
-          <span>Update “{lastAppliedView.name}”</span>
+          {isBusySaving ? (
+            <Loader2 className="w-3 h-3 animate-spin" />
+          ) : (
+            <Save className="w-3 h-3" />
+          )}
+          <span>{isBusySaving ? 'Updating...' : `Update “${lastAppliedView.name}”`}</span>
         </button>
       )}
 
@@ -438,27 +491,37 @@ export default function SavedViewsBar({
           <input
             type="text"
             value={viewName}
+            disabled={isBusySaving}
             onChange={(e) => setViewName(e.target.value)}
             placeholder="View name..."
             autoFocus
             style={{ fontSize: '11px' }}
-            className="h-6 text-[11px] leading-tight bg-white border border-blue-200 rounded-md px-2 text-gray-800 focus:outline-none focus:border-blue-500 w-28 sm:w-32"
+            className="h-6 text-[11px] leading-tight bg-white border border-blue-200 rounded-md px-2 text-gray-800 focus:outline-none focus:border-blue-500 w-28 sm:w-32 disabled:opacity-60"
           />
           <button
             type="submit"
+            disabled={isBusySaving || !viewName.trim()}
             aria-label="Confirm save view"
-            className="h-6 px-2 rounded-md bg-blue-600 text-white text-[11px] font-semibold hover:bg-blue-700 cursor-pointer flex items-center shrink-0"
+            className="h-6 px-2 rounded-md bg-blue-600 text-white text-[11px] font-semibold hover:bg-blue-700 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1 shrink-0"
           >
-            <Check className="w-3 h-3" />
+            {isBusySaving ? (
+              <>
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Saving...</span>
+              </>
+            ) : (
+              <Check className="w-3 h-3" />
+            )}
           </button>
           <button
             type="button"
+            disabled={isBusySaving}
             onClick={() => {
               setIsCreating(false);
               setViewName('');
             }}
             aria-label="Cancel save view"
-            className="h-6 px-2 rounded-md bg-gray-100 text-gray-600 text-[11px] font-semibold hover:bg-gray-200 cursor-pointer flex items-center shrink-0"
+            className="h-6 px-2 rounded-md bg-gray-100 text-gray-600 text-[11px] font-semibold hover:bg-gray-200 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed flex items-center shrink-0"
           >
             <X className="w-3 h-3" />
           </button>
@@ -466,11 +529,21 @@ export default function SavedViewsBar({
       ) : (
         <button
           type="button"
+          disabled={isBusySaving}
           onClick={() => setIsCreating(true)}
-          className="h-6 px-2.5 rounded-md bg-blue-600 text-white text-[11px] leading-none font-semibold hover:bg-blue-700 transition-colors cursor-pointer flex items-center gap-1"
+          className="h-6 px-2.5 rounded-md bg-blue-600 text-white text-[11px] leading-none font-semibold hover:bg-blue-700 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-1"
         >
-          <Plus className="w-3 h-3" />
-          <span>Save View</span>
+          {isBusySaving ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin" />
+              <span>Saving...</span>
+            </>
+          ) : (
+            <>
+              <Plus className="w-3 h-3" />
+              <span>Save View</span>
+            </>
+          )}
         </button>
       )}
 

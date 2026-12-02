@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { LogItem } from '@/components/LogCard';
 import { useUndoToast } from '@/components/UndoToastProvider';
@@ -42,12 +42,66 @@ interface FieldValueExplorerProps {
   onSaveExplorerView?: (config: ExplorerViewSaveConfig) => void;
 }
 
+interface PersistedExplorerState {
+  selectedCategoryId: string;
+  selectedFieldKey: string;
+  selectedValue: string;
+  sortConfig: ExplorerSortConfig | null;
+}
+
 const SORTABLE_META_COLUMNS = new Set([
   '__title__',
   '__notes__',
   '__tags__',
   '__last_modified__',
 ]);
+
+const EXPLORER_SESSION_PREFIX = 'loggerlogger_explorer_state_v1:';
+
+function getExplorerSessionKey(userId: string): string {
+  return `${EXPLORER_SESSION_PREFIX}${userId || 'default'}`;
+}
+
+function readPersistedExplorerState(userId: string): Partial<PersistedExplorerState> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(getExplorerSessionKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const validSort =
+      parsed.sortConfig &&
+      typeof parsed.sortConfig === 'object' &&
+      typeof parsed.sortConfig.columnKey === 'string' &&
+      (parsed.sortConfig.direction === 'asc' || parsed.sortConfig.direction === 'desc')
+        ? ({
+            columnKey: parsed.sortConfig.columnKey,
+            direction: parsed.sortConfig.direction,
+          } as ExplorerSortConfig)
+        : null;
+
+    return {
+      selectedCategoryId:
+        typeof parsed.selectedCategoryId === 'string' ? parsed.selectedCategoryId : '',
+      selectedFieldKey:
+        typeof parsed.selectedFieldKey === 'string' ? parsed.selectedFieldKey : '',
+      selectedValue: typeof parsed.selectedValue === 'string' ? parsed.selectedValue : '',
+      sortConfig: validSort,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedExplorerState(userId: string, state: PersistedExplorerState): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(getExplorerSessionKey(userId), JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-browsing errors
+  }
+}
 
 function normalizeLookupKey(val?: string): string {
   if (!val) return '';
@@ -132,6 +186,10 @@ export default function FieldValueExplorer({
   const [selectedFieldKey, setSelectedFieldKey] = useState<string>('');
   const [selectedValue, setSelectedValue] = useState<string>('');
   const [sortConfig, setSortConfig] = useState<ExplorerSortConfig | null>(null);
+  const [hasHydratedSession, setHasHydratedSession] = useState<boolean>(false);
+
+  const prevCategoryIdRef = useRef<string | null>(null);
+  const prevFieldKeyRef = useRef<string | null>(null);
 
   const [draftTitles, setDraftTitles] = useState<Record<string, string>>({});
   const [draftInputs, setDraftInputs] = useState<Record<string, string>>({});
@@ -140,11 +198,83 @@ export default function FieldValueExplorer({
   const [savingCellKey, setSavingCellKey] = useState<string | null>(null);
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
 
+  // Hydrate persisted Field Explorer selections from sessionStorage
   useEffect(() => {
-    if (!selectedCategoryId && categories.length > 0) {
+    const saved = readPersistedExplorerState(userId);
+    if (saved.selectedCategoryId) {
+      setSelectedCategoryId(saved.selectedCategoryId);
+    }
+    if (saved.selectedFieldKey) {
+      setSelectedFieldKey(saved.selectedFieldKey);
+    }
+    if (saved.selectedValue) {
+      setSelectedValue(saved.selectedValue);
+    }
+    if (saved.sortConfig) {
+      setSortConfig(saved.sortConfig);
+    }
+    setHasHydratedSession(true);
+  }, [userId]);
+
+  // Persist Field Explorer selections to sessionStorage after hydration
+  useEffect(() => {
+    if (!hasHydratedSession) return;
+    writePersistedExplorerState(userId, {
+      selectedCategoryId,
+      selectedFieldKey,
+      selectedValue,
+      sortConfig,
+    });
+  }, [
+    userId,
+    hasHydratedSession,
+    selectedCategoryId,
+    selectedFieldKey,
+    selectedValue,
+    sortConfig,
+  ]);
+
+  useEffect(() => {
+    if (!hasHydratedSession || categories.length === 0) return;
+
+    if (!selectedCategoryId) {
+      setSelectedCategoryId(String(categories[0]._id));
+      return;
+    }
+
+    const exists = categories.some((c) => String(c._id) === String(selectedCategoryId));
+    if (!exists) {
       setSelectedCategoryId(String(categories[0]._id));
     }
-  }, [categories, selectedCategoryId]);
+  }, [hasHydratedSession, categories, selectedCategoryId]);
+
+  // Reset field & value when the user explicitly switches categories
+  useEffect(() => {
+    if (!hasHydratedSession) return;
+    if (prevCategoryIdRef.current === null) {
+      prevCategoryIdRef.current = selectedCategoryId;
+      return;
+    }
+    if (prevCategoryIdRef.current !== selectedCategoryId) {
+      prevCategoryIdRef.current = selectedCategoryId;
+      setSelectedFieldKey('');
+      setSelectedValue('');
+      setSortConfig(null);
+    }
+  }, [hasHydratedSession, selectedCategoryId]);
+
+  // Reset value filter when the user explicitly switches fields
+  useEffect(() => {
+    if (!hasHydratedSession) return;
+    if (prevFieldKeyRef.current === null) {
+      prevFieldKeyRef.current = selectedFieldKey;
+      return;
+    }
+    if (prevFieldKeyRef.current !== selectedFieldKey) {
+      prevFieldKeyRef.current = selectedFieldKey;
+      setSelectedValue('');
+    }
+  }, [hasHydratedSession, selectedFieldKey]);
 
   const selectedCategoryObj = useMemo(
     () => categories.find((c) => String(c._id) === String(selectedCategoryId)),
@@ -185,26 +315,29 @@ export default function FieldValueExplorer({
   }, [selectedCategoryObj, categoryLogs]);
 
   useEffect(() => {
+    if (!hasHydratedSession) return;
     if (availableFields.length === 0) {
-      setSelectedFieldKey('');
-      setSelectedValue('');
+      if (categories.length > 0 && selectedCategoryId) {
+        setSelectedFieldKey('');
+        setSelectedValue('');
+      }
       return;
     }
-    if (!availableFields.some((f) => f.key === selectedFieldKey)) {
+    if (!selectedFieldKey || !availableFields.some((f) => f.key === selectedFieldKey)) {
       setSelectedFieldKey(pickPreferredFieldKey(availableFields));
-      setSelectedValue('');
     }
-  }, [availableFields, selectedFieldKey]);
+  }, [hasHydratedSession, categories.length, selectedCategoryId, availableFields, selectedFieldKey]);
 
   useEffect(() => {
-    if (!sortConfig) return;
+    if (!hasHydratedSession || !sortConfig) return;
+    if (availableFields.length === 0) return;
     if (
       !SORTABLE_META_COLUMNS.has(sortConfig.columnKey) &&
       !availableFields.some((f) => f.key === sortConfig.columnKey)
     ) {
       setSortConfig(null);
     }
-  }, [availableFields, sortConfig]);
+  }, [hasHydratedSession, availableFields, sortConfig]);
 
   const activeField = useMemo(
     () => availableFields.find((f) => f.key === selectedFieldKey) || null,
@@ -222,8 +355,8 @@ export default function FieldValueExplorer({
   );
 
   useEffect(() => {
+    if (!hasHydratedSession) return;
     if (!activeField) {
-      setSelectedValue('');
       return;
     }
     if (
@@ -237,7 +370,7 @@ export default function FieldValueExplorer({
     if (firstWithLogs) setSelectedValue(firstWithLogs.value);
     else if (valueOptions.length > 0) setSelectedValue(valueOptions[0].value);
     else setSelectedValue(ALL_VALUES_SENTINEL);
-  }, [activeField, valueOptions, selectedValue]);
+  }, [hasHydratedSession, activeField, valueOptions, selectedValue]);
 
   const sortedLogs = useMemo(
     () =>

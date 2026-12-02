@@ -23,6 +23,8 @@ export interface LogItem {
   tags?: string[];
   timestamp?: string | Date;
   loggedAt?: string | Date;
+  createdAt?: string | Date;
+  updatedAt?: string | Date;
   notes?: string;
   attributes?: Record<string, any>;
 }
@@ -210,7 +212,7 @@ export default function LogCard({
 
   const showDetailsBody = isFullCardEditing || !isCollapsed;
 
-  const dateValue = log.timestamp || log.loggedAt;
+  const dateValue = log.updatedAt || log.timestamp || log.loggedAt || log.createdAt;
   const formattedDate = dateValue
     ? new Date(dateValue).toLocaleString(undefined, {
         dateStyle: 'medium',
@@ -654,7 +656,10 @@ export default function LogCard({
   ) : null;
 
   const timestampPill = formattedDate ? (
-    <div className="inline-flex items-center gap-1 text-[11px] leading-none font-medium text-gray-500 bg-blue-50/50 px-1.5 py-0.5 rounded-md border border-blue-100/60 shrink-0">
+    <div
+      title="Last modified"
+      className="inline-flex items-center gap-1 text-[11px] leading-none font-medium text-gray-500 bg-blue-50/50 px-1.5 py-0.5 rounded-md border border-blue-100/60 shrink-0"
+    >
       <Clock className="w-3 h-3 text-blue-500 shrink-0" />
       <span className="leading-none">{formattedDate}</span>
     </div>
