@@ -2,7 +2,7 @@
 
 import { UndoToastProvider, useUndoToast } from '@/components/UndoToastProvider';
 import { useState, useEffect, Suspense, useCallback } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { Plus, Menu, X, Layers3 } from 'lucide-react';
 import Sidebar from '@/components/Sidebar';
 import LogModal, { CategoryTemplate } from '@/components/LogModal';
@@ -35,11 +35,13 @@ function DashboardContent({
   children,
 }: DashboardLayoutClientProps) {
   const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const { showUndoToast } = useUndoToast();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [pendingHref, setPendingHref] = useState<string | null>(null);
   const [editingLog, setEditingLog] = useState<LogItem | null>(null);
   const [categories, setCategories] = useState<CategoryTemplate[]>([]);
 
@@ -64,6 +66,38 @@ function DashboardContent({
       window.removeEventListener('editLog', handleEditLogEvent as EventListener);
     };
   }, [loadCategories]);
+
+  // Close mobile sidebar only once navigation reaches the target route (or route changes)
+  useEffect(() => {
+    if (!pendingHref) return;
+    if (pathname === pendingHref || pathname !== window.location.pathname) {
+      setPendingHref(null);
+      if (typeof window !== 'undefined' && window.innerWidth < 1280) {
+        setSidebarOpen(false);
+      }
+    }
+  }, [pathname, searchParams, pendingHref]);
+
+  const handleNavigateStart = useCallback(
+    (href: string) => {
+      if (!href) return;
+      if (href === pathname) {
+        if (typeof window !== 'undefined' && window.innerWidth < 1280) {
+          setSidebarOpen(false);
+        }
+        return;
+      }
+      setPendingHref(href);
+    },
+    [pathname]
+  );
+
+  const handleBackdropClick = useCallback(() => {
+    // Allow manual dismissal if no route navigation is currently in flight
+    if (!pendingHref) {
+      setSidebarOpen(false);
+    }
+  }, [pendingHref]);
 
   const handleCreateCategory = async (newCatData: any) => {
     await createCategory({ ...newCatData, userId });
@@ -118,7 +152,10 @@ function DashboardContent({
       <header className="xl:hidden h-14 bg-white border-b border-blue-100 px-3 flex items-center justify-between shrink-0 sticky top-0 z-30 shadow-2xs w-full gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <button
-            onClick={() => setSidebarOpen(!sidebarOpen)}
+            onClick={() => {
+              setPendingHref(null);
+              setSidebarOpen(!sidebarOpen);
+            }}
             className="p-1.5 rounded-xl bg-blue-50/60 text-blue-600 hover:bg-blue-100 transition-colors cursor-pointer shrink-0"
             aria-label="Toggle Navigation Menu"
           >
@@ -129,7 +166,6 @@ function DashboardContent({
             <div className="flex items-center justify-center w-7 h-7 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 shadow-sm shrink-0">
               <Layers3 className="w-4 h-4 text-white" />
             </div>
-            {/* Further increased mobile brand text size */}
             <span className="text-lg font-extrabold text-gray-950 tracking-tighter truncate">
               Logger<span className="text-blue-600">Logger</span>
             </span>
@@ -152,7 +188,6 @@ function DashboardContent({
           <div className="flex items-center justify-center w-8 h-8 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 shadow-md">
             <Layers3 className="w-4 h-4 text-white" />
           </div>
-          {/* Further increased desktop brand text size */}
           <span className="text-xl font-extrabold text-gray-950 tracking-tighter">
             Logger<span className="text-blue-600">Logger</span>
           </span>
@@ -173,7 +208,7 @@ function DashboardContent({
       {/* Backdrop for mobile/iPad drawer */}
       {sidebarOpen && (
         <div
-          onClick={() => setSidebarOpen(false)}
+          onClick={handleBackdropClick}
           className="fixed inset-0 bg-black/20 backdrop-blur-xs z-40 xl:hidden transition-opacity"
         />
       )}
@@ -185,15 +220,14 @@ function DashboardContent({
           className={`fixed xl:static inset-y-0 left-0 z-50 w-64 bg-white border-r border-blue-100 flex flex-col transition-transform duration-300 ease-in-out h-full ${
             sidebarOpen ? 'translate-x-0 shadow-xl' : '-translate-x-full xl:translate-x-0'
           }`}
-          onClick={() => {
-            if (window.innerWidth < 1280) setSidebarOpen(false);
-          }}
         >
           <Sidebar
             userName={userName}
             userRole={userRole}
             userPlan={userPlan}
             userFeatures={userFeatures}
+            pendingHref={pendingHref}
+            onNavigateStart={handleNavigateStart}
           />
         </div>
 
@@ -229,7 +263,13 @@ export default function DashboardLayoutClient({
   children,
 }: DashboardLayoutClientProps) {
   return (
-    <Suspense fallback={<div className="flex h-screen items-center justify-center text-gray-400">Loading dashboard...</div>}>
+    <Suspense
+      fallback={
+        <div className="flex h-screen items-center justify-center text-gray-400">
+          Loading dashboard...
+        </div>
+      }
+    >
       <UndoToastProvider>
         <DashboardContent
           userId={userId}

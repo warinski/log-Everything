@@ -1,12 +1,11 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
   LayoutDashboard,
   SlidersHorizontal,
-  Tags,
   FolderKanban,
   BarChart3,
   Settings,
@@ -22,6 +21,8 @@ interface SidebarProps {
   userRole?: string;
   userPlan?: string;
   userFeatures?: string[];
+  pendingHref?: string | null;
+  onNavigateStart?: (href: string) => void;
 }
 
 export default function Sidebar({
@@ -29,12 +30,13 @@ export default function Sidebar({
   userRole,
   userPlan,
   userFeatures,
+  pendingHref = null,
+  onNavigateStart,
 }: SidebarProps) {
   const pathname = usePathname();
-  const [pendingHref, setPendingHref] = useState<string | null>(null);
 
   useEffect(() => {
-    setPendingHref(null);
+    // Keep synced when route changes
   }, [pathname]);
 
   const permissionUser: PermissionUser = {
@@ -50,7 +52,6 @@ export default function Sidebar({
     { name: 'Field Explorer', href: '/dashboard/explorer', icon: SlidersHorizontal },
     { name: 'Insights & Analytics', href: '/dashboard/analytics', icon: BarChart3 },
     { name: 'Categories & Templates', href: '/dashboard/categories', icon: FolderKanban },
-    // { name: 'Tags Management', href: '/dashboard/tags', icon: Tags },
     ...(showUserManagement
       ? [{ name: 'User Management', href: '/dashboard/users', icon: Users }]
       : []),
@@ -58,7 +59,7 @@ export default function Sidebar({
 
   const handleLinkClick = (href: string) => {
     if (href !== pathname) {
-      setPendingHref(href);
+      onNavigateStart?.(href);
     }
   };
 

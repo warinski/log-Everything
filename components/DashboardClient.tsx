@@ -153,18 +153,6 @@ export default function DashboardClient({
   const isFirstFilterEffectRef = useRef(true);
   const prevFilterActiveRef = useRef(false);
 
-  const filtersRef = useRef({
-    selectedCategory: '',
-    selectedTags: [] as string[],
-    activeSearch: '',
-  });
-
-  filtersRef.current = {
-    selectedCategory,
-    selectedTags,
-    activeSearch,
-  };
-
   // Hydrate persisted dashboard filters/search/page/expanded state from sessionStorage
   useEffect(() => {
     const saved = readPersistedDashboardState(userId);
@@ -288,36 +276,47 @@ export default function DashboardClient({
   );
 
   // Refresh only filtered logs while preserving active filter and search states
-  const refreshLogs = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
-    const { selectedCategory: cat, selectedTags: tags, activeSearch: search } = filtersRef.current;
+  const refreshLogs = useCallback(
+    async (
+      overrideFilters?: { category?: string; tags?: string[]; search?: string },
+      showSpinner = true
+    ) => {
+      const seq = ++requestSeqRef.current;
+      const cat = (overrideFilters?.category ?? selectedCategory).trim();
+      const tags = overrideFilters?.tags ?? selectedTags;
+      const search = overrideFilters?.search ?? activeSearch;
 
-    try {
-      const filteredLogs = await getFilteredLogs({
-        userId,
-        categoryId: cat || undefined,
-        tags: tags.length > 0 ? tags : undefined,
-        searchQuery: search.trim() || undefined,
-      });
+      try {
+        if (showSpinner) setIsLoading(true);
+        const filteredLogs = await getFilteredLogs({
+          userId,
+          categoryId: cat || undefined,
+          tags: tags.length > 0 ? tags : undefined,
+          searchQuery: search.trim() || undefined,
+        });
 
-      if (seq !== requestSeqRef.current) return;
+        if (seq !== requestSeqRef.current) return;
 
-      const strictlyFiltered = filterLogsAgainstState(filteredLogs || [], cat, tags, search);
-      setLogs(strictlyFiltered);
-    } catch (error) {
-      if (seq !== requestSeqRef.current) return;
-      console.error('Failed to refresh logs:', error);
-    } finally {
-      if (seq === requestSeqRef.current) {
-        setIsLoading(false);
+        const strictlyFiltered = filterLogsAgainstState(filteredLogs || [], cat, tags, search);
+        setLogs(strictlyFiltered);
+      } catch (error) {
+        if (seq !== requestSeqRef.current) return;
+        console.error('Failed to refresh logs:', error);
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setIsLoading(false);
+        }
       }
-    }
-  }, [userId, filterLogsAgainstState]);
+    },
+    [userId, selectedCategory, selectedTags, activeSearch, filterLogsAgainstState]
+  );
 
   const loadData = useCallback(
     async (showSpinner = true) => {
       const seq = ++requestSeqRef.current;
-      const { selectedCategory: cat, selectedTags: tags, activeSearch: search } = filtersRef.current;
+      const cat = selectedCategory.trim();
+      const tags = selectedTags;
+      const search = activeSearch;
 
       try {
         if (showSpinner) setIsLoading(true);
@@ -344,7 +343,7 @@ export default function DashboardClient({
         }
       }
     },
-    [userId, filterLogsAgainstState]
+    [userId, selectedCategory, selectedTags, activeSearch, filterLogsAgainstState]
   );
 
   useEffect(() => {
@@ -363,20 +362,21 @@ export default function DashboardClient({
   useEffect(() => {
     if (!hasHydratedSession) return;
 
-    const { selectedCategory: cat, selectedTags: tags, activeSearch: search } = filtersRef.current;
-    const hasInitialFilters = Boolean(cat.trim() || tags.length > 0 || search.trim());
+    const hasInitialFilters = Boolean(
+      selectedCategory.trim() || selectedTags.length > 0 || activeSearch.trim()
+    );
     const shouldShowSpinner = !hasInitialFilters && initialLogs.length === 0;
 
     hasInitializedRef.current = true;
     loadData(shouldShowSpinner);
 
     const handleLogRefresh = () => {
-      refreshLogs();
+      refreshLogs(undefined, false);
     };
 
     const handleCategoryRefresh = () => {
       loadCategories();
-      refreshLogs();
+      refreshLogs(undefined, false);
     };
 
     const handleEditLogEvent = (e: Event) => {
@@ -395,7 +395,16 @@ export default function DashboardClient({
       window.removeEventListener('categoryCreated', handleCategoryRefresh);
       window.removeEventListener('editLog', handleEditLogEvent as EventListener);
     };
-  }, [hasHydratedSession, initialLogs.length, loadData, loadCategories, refreshLogs]);
+  }, [
+    hasHydratedSession,
+    initialLogs.length,
+    selectedCategory,
+    selectedTags,
+    activeSearch,
+    loadData,
+    loadCategories,
+    refreshLogs,
+  ]);
 
   // Re-query filtered logs whenever category, tags, or search changes
   useEffect(() => {
@@ -405,8 +414,14 @@ export default function DashboardClient({
       return;
     }
     setCurrentPage(1);
-    refreshLogs();
+    refreshLogs(undefined, true);
   }, [selectedCategory, selectedTags, activeSearch, refreshLogs]);
+
+  const handleCategoryChange = useCallback((nextCategoryId: string) => {
+    const normalized = nextCategoryId ? String(nextCategoryId).trim() : '';
+    setSelectedCategory(normalized);
+    setCurrentPage(1);
+  }, []);
 
   const sortedLogs = useMemo(() => {
     return logs.slice().sort((a: any, b: any) => {
@@ -486,7 +501,7 @@ export default function DashboardClient({
     } else {
       await createLog({ ...payload, userId });
     }
-    await refreshLogs();
+    await refreshLogs(undefined, false);
   };
 
   const handleLogAgain = async (sourceLog: LogItem) => {
@@ -506,7 +521,7 @@ export default function DashboardClient({
 
     await createLog(newLogPayload);
     window.dispatchEvent(new CustomEvent('logCreated'));
-    await refreshLogs();
+    await refreshLogs(undefined, false);
   };
 
   const handleCreateCategory = async (catData: any): Promise<any> => {
@@ -527,7 +542,7 @@ export default function DashboardClient({
     }
 
     window.dispatchEvent(new CustomEvent('categoryCreated'));
-    await Promise.all([loadCategories(), refreshLogs()]);
+    await Promise.all([loadCategories(), refreshLogs(undefined, false)]);
     return result;
   };
 
@@ -556,7 +571,7 @@ export default function DashboardClient({
         window.history.pushState({}, '', '/dashboard');
       }
     }
-    refreshLogs();
+    refreshLogs({ category: '', tags: [], search: '' }, true);
   }, [userId, urlSearchQuery, refreshLogs]);
 
   const handleDeleteLog = useCallback(
@@ -588,7 +603,7 @@ export default function DashboardClient({
               if (restored) {
                 setLogs((prev) => [restored, ...prev]);
               } else {
-                await refreshLogs();
+                await refreshLogs(undefined, false);
               }
             },
           });
@@ -625,7 +640,7 @@ export default function DashboardClient({
         <FilterBar
           categories={categories}
           selectedCategory={selectedCategory}
-          setSelectedCategory={setSelectedCategory}
+          setSelectedCategory={handleCategoryChange}
           selectedTags={selectedTags}
           removeTag={removeTagFilter}
           searchQuery={searchQuery}
@@ -715,7 +730,7 @@ export default function DashboardClient({
                   onDelete={handleDeleteLog}
                   onTagClick={addTagFilter}
                   onLogAgain={handleLogAgain}
-                  onSuccess={refreshLogs}
+                  onSuccess={() => refreshLogs(undefined, false)}
                 />
               ))}
             </div>
@@ -748,7 +763,7 @@ export default function DashboardClient({
         onSaveLog={handleSaveLog}
         onCreateCategory={handleCreateCategory}
         onCategoriesRefresh={loadCategories}
-        onSuccess={() => refreshLogs()}
+        onSuccess={() => refreshLogs(undefined, false)}
       />
     </div>
   );

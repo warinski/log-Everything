@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { Download, FileSpreadsheet, FileJson, Eye, EyeOff, BarChart3 } from 'lucide-react';
+import { Download, FileSpreadsheet, FileJson, Eye, EyeOff, BarChart3, Loader2 } from 'lucide-react';
 import { createLog, deleteLog, getFilteredLogs, updateLog } from '@/lib/actions/logActions';
 import { getUserCategories } from '@/lib/actions/categoryActions';
 import {
@@ -133,11 +133,13 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   const searchParams = useSearchParams();
   const requestedViewId = searchParams.get('view');
   const appliedQueryViewIdRef = useRef<string | null>(null);
+  const requestSeqRef = useRef(0);
   const { showUndoToast } = useUndoToast();
 
   const [categories, setCategories] = useState<CategoryTemplate[]>([]);
   const [logs, setLogs] = useState<LogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isFetchingLogs, setIsFetchingLogs] = useState(true);
   const [hasHydratedSession, setHasHydratedSession] = useState(false);
 
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
@@ -237,20 +239,27 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   }, []);
 
   const loadData = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     try {
       setIsLoading(true);
+      setIsFetchingLogs(true);
       const [fetchedCats, fetchedLogs, fetchedViews] = await Promise.all([
         getUserCategories(userId),
         getFilteredLogs({ userId, limit: ANALYTICS_LOG_LIMIT }),
         getSavedViews(userId),
       ]);
+      if (seq !== requestSeqRef.current) return;
       setCategories(fetchedCats || []);
       setLogs(fetchedLogs || []);
       setSavedViews(fetchedViews || []);
     } catch (error) {
+      if (seq !== requestSeqRef.current) return;
       console.error('Failed to load analytics data:', error);
     } finally {
-      setIsLoading(false);
+      if (seq === requestSeqRef.current) {
+        setIsLoading(false);
+        setIsFetchingLogs(false);
+      }
     }
   }, [userId]);
 
@@ -497,7 +506,6 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
     [singleCategoryObj, selectedCategories, categories, filteredLogs]
   );
 
-  // Build ExplorerFieldOption[] for attribute columns so ExplorerLogsTable works identically
   const explorerAttributeFields: ExplorerFieldOption[] = useMemo(() => {
     const fromExplorer = getAvailableExplorerFields(
       singleCategoryObj,
@@ -550,7 +558,6 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
 
   void handleSort;
 
-  // Bridge ExplorerLogsTable's single-column toggleSort onto sortConfigs
   const handleExplorerToggleSort = useCallback(
     (columnKey: string) => {
       invalidateActiveView();
@@ -978,6 +985,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
   };
 
   const resetSortToTimestamp = () => setSortConfigs([]);
+  const isFetchingAnalytics = isLoading || isFetchingLogs;
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col space-y-4 px-2 sm:px-4 pb-12">
@@ -993,7 +1001,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
           <button
             type="button"
             onClick={() => handleExport('csv')}
-            disabled={sortedLogs.length === 0}
+            disabled={isFetchingAnalytics || sortedLogs.length === 0}
             className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white border border-blue-200 hover:bg-blue-50 text-blue-700 text-xs sm:text-sm font-semibold rounded-xl shadow-2xs transition-all cursor-pointer disabled:opacity-50"
           >
             <Download className="w-4 h-4 text-blue-600" /> CSV
@@ -1001,7 +1009,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
           <button
             type="button"
             onClick={() => handleExport('xlsx')}
-            disabled={sortedLogs.length === 0}
+            disabled={isFetchingAnalytics || sortedLogs.length === 0}
             className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white border border-blue-200 hover:bg-blue-50 text-blue-700 text-xs sm:text-sm font-semibold rounded-xl shadow-2xs transition-all cursor-pointer disabled:opacity-50"
           >
             <FileSpreadsheet className="w-4 h-4 text-blue-600" /> XLSX
@@ -1009,7 +1017,7 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
           <button
             type="button"
             onClick={() => handleExport('json')}
-            disabled={sortedLogs.length === 0}
+            disabled={isFetchingAnalytics || sortedLogs.length === 0}
             className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white border border-blue-200 hover:bg-blue-50 text-blue-700 text-xs sm:text-sm font-semibold rounded-xl shadow-2xs transition-all cursor-pointer disabled:opacity-50"
           >
             <FileJson className="w-4 h-4 text-blue-600" /> JSON
@@ -1070,53 +1078,66 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
         }}
       />
 
-      <SummaryCardsSection
-        isMultiCategoryScope={isMultiCategoryScope}
-        totalLogs={aggregates.totalLogs}
-        categoryBreakdownCount={aggregates.categoryBreakdownCount}
-        categoryBreakdown={aggregates.categoryBreakdown}
-        fieldStats={aggregates.fieldStats}
-        pieSlices={pieSlices}
-        activePieField={activePieField}
-        selectedPieFieldKey={selectedPieFieldKey}
-        onSelectPieField={(key) => {
-          invalidateActiveView();
-          setSelectedPieFieldKey(key);
-        }}
-        filteredLogs={filteredLogs}
-        categories={categories}
-        timelineGranularity={timelineGranularity}
-        onTimelineGranularityChange={(val) => {
-          invalidateActiveView();
-          setTimelineGranularity(val);
-        }}
-        timelineMetricKey={timelineMetricKey}
-        onTimelineMetricChange={(val) => {
-          invalidateActiveView();
-          setTimelineMetricKey(val);
-        }}
-        breakdownFieldKey={breakdownFieldKey}
-        onBreakdownFieldChange={(val) => {
-          invalidateActiveView();
-          setBreakdownFieldKey(val);
-        }}
-        breakdownMetricKey={breakdownMetricKey}
-        onBreakdownMetricChange={(val) => {
-          invalidateActiveView();
-          setBreakdownMetricKey(val);
-        }}
-        hiddenCardKeys={hiddenCardKeys}
-        onHiddenCardKeysChange={(nextHidden) => {
-          invalidateActiveView();
-          setHiddenCardKeys(nextHidden);
-        }}
-        sortConfigs={sortConfigs}
-        onCardSortDirectionChange={handleCardSortDirectionChange}
-        onExpandCard={(target) => {
-          setModalHoveredSliceIndex(null);
-          setExpandedCard(target);
-        }}
-      />
+      {isFetchingAnalytics && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border border-blue-100 bg-blue-50/70 text-blue-700 text-xs sm:text-sm font-medium"
+        >
+          <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" />
+          <span>Fetching matching logs and analytics cards...</span>
+        </div>
+      )}
+
+      <div className={isFetchingAnalytics ? 'opacity-70 transition-opacity' : 'transition-opacity'}>
+        <SummaryCardsSection
+          isMultiCategoryScope={isMultiCategoryScope}
+          totalLogs={aggregates.totalLogs}
+          categoryBreakdownCount={aggregates.categoryBreakdownCount}
+          categoryBreakdown={aggregates.categoryBreakdown}
+          fieldStats={aggregates.fieldStats}
+          pieSlices={pieSlices}
+          activePieField={activePieField}
+          selectedPieFieldKey={selectedPieFieldKey}
+          onSelectPieField={(key) => {
+            invalidateActiveView();
+            setSelectedPieFieldKey(key);
+          }}
+          filteredLogs={filteredLogs}
+          categories={categories}
+          timelineGranularity={timelineGranularity}
+          onTimelineGranularityChange={(val) => {
+            invalidateActiveView();
+            setTimelineGranularity(val);
+          }}
+          timelineMetricKey={timelineMetricKey}
+          onTimelineMetricChange={(val) => {
+            invalidateActiveView();
+            setTimelineMetricKey(val);
+          }}
+          breakdownFieldKey={breakdownFieldKey}
+          onBreakdownFieldChange={(val) => {
+            invalidateActiveView();
+            setBreakdownFieldKey(val);
+          }}
+          breakdownMetricKey={breakdownMetricKey}
+          onBreakdownMetricChange={(val) => {
+            invalidateActiveView();
+            setBreakdownMetricKey(val);
+          }}
+          hiddenCardKeys={hiddenCardKeys}
+          onHiddenCardKeysChange={(nextHidden) => {
+            invalidateActiveView();
+            setHiddenCardKeys(nextHidden);
+          }}
+          sortConfigs={sortConfigs}
+          onCardSortDirectionChange={handleCardSortDirectionChange}
+          onExpandCard={(target) => {
+            setModalHoveredSliceIndex(null);
+            setExpandedCard(target);
+          }}
+        />
+      </div>
 
       {/* Subtle centered borderless toggle for Table of Matching Logs after all Analytics Cards */}
       <div className="flex items-center justify-center pt-1">
@@ -1132,14 +1153,17 @@ export default function AnalyticsClient({ userId }: AnalyticsClientProps) {
             <Eye className="w-4 h-4 text-blue-600" />
           )}
           <span>Table of Matching Logs</span>
-          <span className="text-xs text-gray-400">({sortedLogs.length})</span>
+          <span className="text-xs text-gray-400">
+            {isFetchingAnalytics ? '(loading...)' : `(${sortedLogs.length})`}
+          </span>
         </button>
       </div>
 
       {showDataTable &&
-        (isLoading ? (
-          <div className="rounded-xl border border-dashed border-gray-200 p-6 text-center text-sm text-gray-500">
-            Loading matching logs...
+        (isFetchingAnalytics ? (
+          <div className="rounded-xl border border-blue-100 bg-blue-50/40 p-6 flex items-center justify-center gap-2 text-xs sm:text-sm text-blue-700">
+            <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" />
+            <span>Fetching matching logs and analytics cards...</span>
           </div>
         ) : (
           <ExplorerLogsTable
